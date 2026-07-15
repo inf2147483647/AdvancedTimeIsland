@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -7,25 +9,27 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
 using AdvancedTimeIsland.Helpers;
 using ClassIsland.Core.Abstractions.Controls;
 using ClassIsland.Core.Attributes;
 using ClassIsland.Core.Enums.SettingsWindow;
-using FluentAvalonia.UI.Controls;
 
 namespace AdvancedTimeIsland.Views.Settings;
 
-[SettingsPageInfo("AdvancedTimeIslandMamianQun", "马面裙", true, SettingsPageCategory.Debug)]  // 别问作者为什么先开发这个页面，因为作者也穿马面裙（bushi）
-public class MamianQunPage : SettingsPageBase
+[SettingsPageInfo("AdvancedTimeIslandMamianQunCeZhe", "马面裙 侧褶", true, SettingsPageCategory.Debug)]
+public class MamianQunCeZhePage : SettingsPageBase
 {
     private Border? _contentBorder;
     private List<TextBlock>? _paragraphTextBlocks;
     private List<TextBlock>? _sectionTextBlocks;
     private TextBlock? _backTextBlock;
     private TextBlock? _douyinLinkTextBlock;
+    private TextBlock? _imageCaptionTextBlock;
+    private Border? _imageContainer;
 
-    public MamianQunPage()
+    public MamianQunCeZhePage()
     {
         InitializeComponent();
     }
@@ -107,28 +111,67 @@ public class MamianQunPage : SettingsPageBase
             Spacing = 8
         };
 
+        var imagePanel = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 4,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+
+        var image = new Image
+        {
+            Stretch = Stretch.Uniform,
+            Margin = new Thickness(0, 4, 0, 4)
+        };
+
+        _imageContainer = new Border
+        {
+            Child = image,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Width = 0
+        };
+
+        _imageContainer.Loaded += UpdateImageWidth;
+        _imageContainer.SizeChanged += (s, e) =>
+        {
+            var parent = _imageContainer.Parent as Control;
+            if (parent != null)
+            {
+                _imageContainer.Width = parent.Bounds.Width * 0.5;
+            }
+        };
+
+        LoadLocalImage("Assets/hanfupage/mamianqun_structure.jpg", image);
+        imagePanel.Children.Add(_imageContainer);
+
+        _imageCaptionTextBlock = new TextBlock
+        {
+            Text = "马面裙 侧褶 结构示意",
+            FontSize = 18,
+            Foreground = ThemeHelper.GetTextBrush(),
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        };
+        imagePanel.Children.Add(_imageCaptionTextBlock);
+
+        panel.Children.Add(imagePanel);
+        panel.Children.Add(new Border { Height = 8 });
+
+        AddSection(panel, "我们一般说的马面裙指的绝大多数是侧褶马面裙，前后有2个平整的裙门。", 18, FontWeight.Bold, ThemeHelper.GetTextBrush());
+        AddParagraph(panel, "");
         AddParagraph(panel, "马面裙，又称“马面褶裙”，是中国汉服中的一种主要裙式。它由前后四个裙门组成，两两重合，外裙门有装饰，内裙门装饰较少或无装饰，侧面呈现出打裥[jiǎn]的特点。裙腰多用白色布，取白头偕老之意，以绳或纽固结。在裙的中间部分，裙门重合形成一个梯形的光面，俗称为“马面”。");
-        AddParagraph(panel, "");
         AddParagraph(panel, "马面裙经由宋代旋裙发展而来，历经辽、金、元等历史阶段，逐渐形成了其独特的样式，在明代达到了成熟，最典型的马面裙流行于清代前后。其风格由明代的清新淡雅到清代的华丽富贵，再到民国的秀丽质朴（民国初马面裙继承清代风格，后来逐渐简约），但它的“马面”结构一直根深蒂固地存在着。五四运动后，受“民主、自由”等思想的影响，女裙与西方接近，传统女裙的元素渐渐消失，马面裙已走近末梢。");
-        AddParagraph(panel, "");
         AddParagraph(panel, "2022年7月，迪奥推出一条标价2.9万元的中长半身裙，前后片交叠剪裁，因与中国传统马面裙的版型相似被指抄袭，引发了公众对于马面裙的热议。");
         AddParagraph(panel, "");
         AddSection(panel, "起源发展", 20, FontWeight.Bold, ThemeHelper.GetLightBlueBrush());
-        AddParagraph(panel, "");
         AddSection(panel, "起源", 18, FontWeight.Bold, ThemeHelper.GetTextBrush());
-        AddParagraph(panel, "");
         AddParagraph(panel, "“马面”一词，最早出现在《明宫史》中：“曳撒，其制后襟不断，而两傍有摆，前襟两截，而下有马面褶，往两旁起。”曳撒最早起源于元代的质孙服，形制为上衣下裳相连。下长过膝、下摆宽大、腰上打上细密横褶后缝以辫线的“腰线袄子”，便于骑射 [14]。但也有说马面裙的历史可以追溯到宋辽，因为宋辽的裙子已经具有马面裙的马面形制了。");
-        AddParagraph(panel, "");
         AddParagraph(panel, "旋裙是宋代女子为方便骑驴而设计的一种功能性的“开胯之裙”。孟晖在《开衩之裙》中道：“此类宋裙乃是由两片面积相等，彼此独立的裙裾合成，做裙时，两扇裙片被部分地叠合在一起，再缝连到裙腰上。一些出土的文物也有马面裙蛛丝马迹，如山西晋祠彩陶中的一尊宋代侍女像上就有马面裙的影子。");
         AddParagraph(panel, "");
         AddSection(panel, "发展", 18, FontWeight.Bold, ThemeHelper.GetTextBrush());
-        AddParagraph(panel, "");
         AddParagraph(panel, "宋代的旋裙发展到明代，逐渐形成了马面裙。明代成化年间，京城人士都喜欢着马面裙。上至一国之母下至黎民百姓，人人皆穿马面裙。只是不同的阶级，马面裙的质地、装饰和色彩都有着严格的区别。只是这时并无“马面裙”之名，裙式简单且未定型，色彩秀丽，整体给人清新淡雅的感觉。");
-        AddParagraph(panel, "");
         AddParagraph(panel, "2024年春节，被称为“新春战袍”的汉服马面裙火了。在山东曹县，以马面裙为主的龙年拜年服，销售额超过3亿元，#曹县卖了3亿的马面裙依然供不应求#等话题冲上热搜。在电商平台，马面裙搜索量暴涨，各大春节晚会上也不乏马面裙的身影。");
-        AddParagraph(panel, "");
         AddParagraph(panel, "截至2024年3月，曹县以马面裙为主的龙年拜年服销售额已超3亿元。在不少电商平台，马面裙颇为受欢迎，成交额也增长迅猛。");
-        AddParagraph(panel, "");
         AddSection(panel, "制作工艺", 20, FontWeight.Bold, ThemeHelper.GetLightBlueBrush());
         AddParagraph(panel, "");
 
@@ -250,6 +293,7 @@ public class MamianQunPage : SettingsPageBase
         AddParagraph(panel, "双交叉法（更显精致）：在身前先交叉一次，再交叉一次，形成紧密的X型纹理，然后绕到身后或侧面系蝴蝶结，正面视觉效果更丰富。");
         AddParagraph(panel, "绕圈再交叉法（适合长系带）：系带从前面交叉绕到后面，再交叉一次回到腰侧，从腰内侧穿出，绕两圈后打结固定，能有效消耗过长的系带。");
         AddParagraph(panel, "隐藏式系法（防臃肿）：打好蝴蝶结后，将蝴蝶结的“耳朵”（线圈）塞进系带下方或裙腰内侧隐藏起来。这样可以保持腰部平整，穿短款上衣或袄子时不会显得腰部臃肿。");
+        AddParagraph(panel, "作者提示：不建议把系带结放在正后方，不然很可能导致系带结压迫脊椎，导致一系列问题！");
         AddParagraph(panel, "");
 
         AddSection(panel, "穿后检查与注意事项", 18, FontWeight.Bold, ThemeHelper.GetTextBrush());
@@ -267,11 +311,7 @@ public class MamianQunPage : SettingsPageBase
 
     private void OnBackClick(object? sender, PointerPressedEventArgs e)
     {
-        var frame = this.FindAncestorOfType<Frame>();
-        if (frame != null && frame.CanGoBack)
-        {
-            frame.GoBack();
-        }
+        FluentAvaloniaCompatibilityHelper.NavigateBack(this);
     }
 
     private void OnDouyinLinkClick(object? sender, PointerPressedEventArgs e)
@@ -301,6 +341,44 @@ public class MamianQunPage : SettingsPageBase
         }
         catch
         {
+        }
+    }
+
+    private void UpdateImageWidth(object? sender, RoutedEventArgs e)
+    {
+        var parent = _imageContainer?.Parent as Control;
+        if (parent != null && _imageContainer != null)
+        {
+            _imageContainer.Width = parent.Bounds.Width * 0.5;
+        }
+    }
+
+    private void LoadLocalImage(string assetPath, Image imageControl)
+    {
+        try
+        {
+            var assemblyLocation = Assembly.GetExecutingAssembly().Location;
+            var pluginDir = Path.GetDirectoryName(assemblyLocation);
+            if (string.IsNullOrEmpty(pluginDir))
+            {
+                imageControl.Source = null;
+                return;
+            }
+
+            var fullPath = Path.Combine(pluginDir, assetPath);
+            if (File.Exists(fullPath))
+            {
+                var bitmap = new Bitmap(fullPath);
+                imageControl.Source = bitmap;
+            }
+            else
+            {
+                imageControl.Source = null;
+            }
+        }
+        catch
+        {
+            imageControl.Source = null;
         }
     }
 
@@ -365,6 +443,9 @@ public class MamianQunPage : SettingsPageBase
 
         if (_douyinLinkTextBlock != null)
             _douyinLinkTextBlock.Foreground = GetAccentBrush();
+
+        if (_imageCaptionTextBlock != null)
+            _imageCaptionTextBlock.Foreground = ThemeHelper.GetTextBrush();
 
         if (_paragraphTextBlocks != null)
         {
