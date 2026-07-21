@@ -389,6 +389,30 @@ Hanfu | Photo Count
                 inlines.Add(styleSpan);
             }
         }
+        else if (inline is Markdig.Syntax.Inlines.CodeInline code)
+        {
+            var codeText = code.Content.ToString();
+            var isUrl = codeText.StartsWith("http://") || codeText.StartsWith("https://");
+            
+            if (isUrl)
+            {
+                var linkSpan = new Span { Foreground = GetAccentBrush(), TextDecorations = TextDecorations.Underline };
+                linkSpan.Inlines.Add(new Run { Text = codeText });
+                inlines.Add(linkSpan);
+            }
+            else
+            {
+                var isDark = ThemeHelper.IsDarkTheme();
+                var codeSpan = new Span
+                {
+                    Background = isDark ? new SolidColorBrush(Color.Parse("#3c3c3c")) : new SolidColorBrush(Color.Parse("#f0f0f0")),
+                    FontFamily = new FontFamily("Consolas, Courier New, monospace"),
+                    FontSize = 13
+                };
+                codeSpan.Inlines.Add(new Run { Text = " " + codeText + " " });
+                inlines.Add(codeSpan);
+            }
+        }
         else if (inline is LinkInline link)
         {
             if (link.IsImage)
@@ -600,6 +624,39 @@ Hanfu | Photo Count
             if (styleSpan != null)
             {
                 yield return styleSpan;
+            }
+        }
+        else if (inline is Markdig.Syntax.Inlines.CodeInline code)
+        {
+            var codeText = code.Content.ToString();
+            var isUrl = codeText.StartsWith("http://") || codeText.StartsWith("https://");
+            
+            if (isUrl)
+            {
+                var linkSpan = new Span { Foreground = GetAccentBrush(), TextDecorations = TextDecorations.Underline };
+                linkSpan.Inlines.Add(new Run { Text = codeText });
+                
+                if (parentTextBlock != null)
+                {
+                    parentTextBlock.PointerPressed += (sender, e) =>
+                    {
+                        OpenLink(codeText);
+                    };
+                }
+                
+                yield return linkSpan;
+            }
+            else
+            {
+                var isDark = ThemeHelper.IsDarkTheme();
+                var codeSpan = new Span
+                {
+                    Background = isDark ? new SolidColorBrush(Color.Parse("#3c3c3c")) : new SolidColorBrush(Color.Parse("#f0f0f0")),
+                    FontFamily = new FontFamily("Consolas, Courier New, monospace"),
+                    FontSize = 13
+                };
+                codeSpan.Inlines.Add(new Run { Text = " " + codeText + " " });
+                yield return codeSpan;
             }
         }
         else if (inline is LinkInline link)
