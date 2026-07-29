@@ -38,7 +38,7 @@ public class HanfuPointNorthPage : HanfuPageTemplate
         var guideItems = new[]
         {
             ("汉服百科", true),
-            ("选购指南", false),
+            ("选购指南", true),
             ("汉服拍照姿势指南", false),
             ("汉服照片修图指南", false)
         };
@@ -74,6 +74,11 @@ public class HanfuPointNorthPage : HanfuPageTemplate
         {
             IAppHost.TryGetService<IUriNavigationService>()?
                 .NavigateWrapped(new Uri("classisland://app/settings/AdvancedTimeIslandHanfu?ci_keepHistory=true"));
+        }
+        else if (text == "选购指南")
+        {
+            IAppHost.TryGetService<IUriNavigationService>()?
+                .NavigateWrapped(new Uri("classisland://app/settings/AdvancedTimeIslandHanfuXuanGouZhiNan?ci_keepHistory=true"));
         }
     }
 
