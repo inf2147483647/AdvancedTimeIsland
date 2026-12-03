@@ -228,6 +228,7 @@ public class PluginSettings : INotifyPropertyChanged
     private bool _floatingScheduleRandomTitle = false;
     private bool _floatingScheduleRandomTitleEnhanced = false;
     private bool _floatingSchedulePreventCapture = false;
+    private bool _floatingScheduleIgnoreExternalClose = false;
     private FloatingScheduleTomorrowShowMode _floatingScheduleTomorrowShowMode = FloatingScheduleTomorrowShowMode.AfterSchool;
     private string _floatingScheduleTomorrowPlaceholderText = "明天没有课程";
     private string _floatingScheduleTodayPlaceholderText = "今天没有课程";
@@ -1074,6 +1075,24 @@ public class PluginSettings : INotifyPropertyChanged
             if (_floatingSchedulePreventCapture != value)
             {
                 _floatingSchedulePreventCapture = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 不响应外部关闭（默认 false）：开启后，来自系统 / 其它程序的关闭请求（WM_CLOSE、Alt+F4 触发的 SC_CLOSE 等）
+    /// 会被丢弃，悬浮窗既不关闭也不隐藏；插件内部的关闭流程（关闭总开关、切换独立进程等）不受影响。
+    /// 任务管理器的"结束任务"等强制终止（TerminateProcess）无法在应用层拦截。
+    /// </summary>
+    public bool FloatingScheduleIgnoreExternalClose
+    {
+        get => _floatingScheduleIgnoreExternalClose;
+        set
+        {
+            if (_floatingScheduleIgnoreExternalClose != value)
+            {
+                _floatingScheduleIgnoreExternalClose = value;
                 OnPropertyChanged();
             }
         }

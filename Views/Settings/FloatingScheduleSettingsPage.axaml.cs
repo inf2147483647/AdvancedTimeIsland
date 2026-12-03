@@ -93,6 +93,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         EnhancedToggle.IsChecked = (s?.FloatingScheduleRandomTitleEnhanced ?? false) && (s?.FloatingScheduleRandomTitle ?? false);
         EnhancedItem.IsEnabled = s?.FloatingScheduleRandomTitle ?? false;
         PreventCaptureToggle.IsChecked = s?.FloatingSchedulePreventCapture ?? false;
+        IgnoreExternalCloseToggle.IsChecked = s?.FloatingScheduleIgnoreExternalClose ?? false;
 
         IndependentToggle.IsChecked = s?.FloatingScheduleIndependentProcess ?? false;
         RandomNameToggle.IsChecked = s?.FloatingScheduleRandomProcessName ?? false;
@@ -105,11 +106,10 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
             IndependentGroup.IsEnabled = false;
         }
 
-        // ---- 外部修改设置后同步本页开关（托盘“退出”、自动化行动等场景） ----
-        if (s != null)
-        {
-            s.PropertyChanged += OnSettingsPropertyChanged;
-        }
+        // ---- 外部修改设置后同步本页开关（托盘菜单、自动化行动等场景） ----
+        //   订阅统一放在 OnLoaded（OnUnloaded 会退订）：宿主可能缓存本页实例，离开再回来时
+        //   若不重新订阅，托盘的任何修改（如层级置顶/置底）都不会反映到本页。
+        //   （不在这里订阅，避免实例被复用后重复订阅）
 
         // ---- 子进程状态：1s 轮询 HostProcessService.StatusText ----
         _independentStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -157,7 +157,30 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
                 if (IndependentToggle.IsChecked != _settings.FloatingScheduleIndependentProcess)
                     IndependentToggle.IsChecked = _settings.FloatingScheduleIndependentProcess;
                 break;
+            case nameof(PluginSettings.FloatingScheduleWindowLayer):
+                SyncLayerCombo();
+                break;
         }
+    }
+
+    /// <summary>把「窗口层级」下拉框对齐到当前设置值（托盘菜单「层级 → 置顶/置底」会从外部改它）。</summary>
+    private void SyncLayerCombo()
+    {
+        if (_settings == null) return;
+        var index = _settings.FloatingScheduleWindowLayer == FloatingScheduleWindowLayer.Topmost ? 1 : 0;
+        if (LayerCombo.SelectedIndex != index) LayerCombo.SelectedIndex = index;
+    }
+
+    /// <summary>页面从"离开→回来"时，把可能被外部（托盘菜单 / 自动化）改过的关键项同步回控件。</summary>
+    private void SyncFromSettings()
+    {
+        if (_settings == null) return;
+        if (EnableToggle.IsChecked != _settings.EnableFloatingSchedule)
+            EnableToggle.IsChecked = _settings.EnableFloatingSchedule;
+        SyncLayerCombo();
+        if (IndependentToggle.IsChecked != _settings.FloatingScheduleIndependentProcess)
+            IndependentToggle.IsChecked = _settings.FloatingScheduleIndependentProcess;
+        SyncIndependentEnabled();
     }
 
     // ==================== 0. 主开关 ====================
@@ -357,7 +380,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         _ => FloatingScheduleHideMode.FollowHost
     };
 
-    // ==================== 4. 规避拦截（随机窗口名 / 增强随机 / 阻止截图） ====================
+    // ==================== 4. 规避拦截（随机窗口名 / 增强随机 / 阻止截图 / 不响应外部关闭） ====================
     private void RandomTitleToggle_Changed(object? sender, RoutedEventArgs e)
     {
         if (_settings == null) return;
@@ -393,6 +416,12 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
     {
         if (_settings != null)
             _settings.FloatingSchedulePreventCapture = PreventCaptureToggle.IsChecked == true;
+    }
+
+    private void IgnoreExternalCloseToggle_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (_settings != null)
+            _settings.FloatingScheduleIgnoreExternalClose = IgnoreExternalCloseToggle.IsChecked == true;
     }
 
     // ==================== 5. 独立进程模式 ====================
@@ -483,6 +512,13 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
 
         if (Application.Current != null)
             Application.Current.ActualThemeVariantChanged += OnThemeVariantChanged;
+        // 重新订阅外部设置变化（OnUnloaded 会退订；宿主缓存页面实例时每次回来都要恢复）
+        if (_settings != null)
+        {
+            _settings.PropertyChanged -= OnSettingsPropertyChanged;
+            _settings.PropertyChanged += OnSettingsPropertyChanged;
+        }
+        SyncFromSettings();   // 离开期间可能被托盘菜单 / 自动化改过
         ApplyThemeColors();
         _independentStatusTimer?.Start();
     }

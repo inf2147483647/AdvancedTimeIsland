@@ -45,6 +45,14 @@ public static class FloatScheduleMaterialApplier
     public static bool SupportsSystemBackdrop(int material) => material == 1 || material == 2;
 
     /// <summary>
+    /// 亚克力是否走"跨平台实现"：非 Windows 上系统没有 DWM 合成背板，但亚克力的配方本身是纯 Avalonia 画刷
+    /// （tint 覆盖层 + 亮度层 + 噪声层 + 内描边），配合窗口的 <c>WindowTransparencyLevel.AcrylicBlur</c>
+    /// （各后端自己实现 blur-behind，macOS 为 NSVisualEffectView）即可在所有 Avalonia 支持的平台生效。
+    /// Windows 仍走原有三级链路（合成材质宿主 → CompositionMaterial.Avalonia → 系统原生背板）。
+    /// </summary>
+    public static bool PortableAcrylic => !OperatingSystem.IsWindows();
+
+    /// <summary>
     /// 背景透卡模糊半径（px）——各材质的核心物理差异之一，供编辑器预览按其模糊自绘背景：
     /// 云母中轻（壁纸轻模糊，取向为"壁纸着色"而非"透视模糊"）、亚克力中等（背景可辨）、液态玻璃≈0（保持清晰，Apple 取向为折射而非模糊）。
     /// </summary>
@@ -70,12 +78,17 @@ public static class FloatScheduleMaterialApplier
     /// osBackdrop=false 表示不透明宿主（编辑器预览）——系统材质采不到背后画面，改走自绘玻璃图层。
     /// 液态玻璃无论何种宿主都走自绘"折射"管线（真实窗口刻意不启用系统模糊，Apple 取向）。
     /// backdropLayer 为调用方（编辑器）提供的"背景透卡"控件（承载被模糊的示例背景），仅 osBackdrop=false 时使用。
+    /// osGlass=true 表示 macOS 26+ 可直接用 Apple 官方 Liquid Glass（NSGlassEffectView）绘制液态玻璃：
+    ///   此时材质 3 由系统合成器接管（0 帧、自带镜面高光/折射），卡片侧不叠任何自绘层；
+    ///   系统不提供该 API 时（Windows / macOS < 26）一律走原本的自绘折射管线。
     /// </summary>
-    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false)
+    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false)
     {
         var cr = new CornerRadius(Math.Max(0, corner));
         var tint = FloatScheduleRenderer.FromArgb(tintArgb);
         card.CornerRadius = cr;
+        // 非液态玻璃：确保窗口里没有残留的系统玻璃视图（macOS 26+ 切换材质时还原 contentView）
+        if (material != 3) FloatScheduleMacGlassHost.Detach();
         // 材质层必须铺满整卡（含原 Padding 区域），否则 card.Background=null 时会出现「1px 描边 + 透明空隙 + 内容」的空心框。
         // 做法：card.Padding 归零；内容内边距改由内层容器承载。
         card.Padding = new Thickness(0);
@@ -111,17 +124,23 @@ public static class FloatScheduleMaterialApplier
                           ? BuildOsNativeBackdrop(inner)                          // Win11：DWM 云母，卡片零自绘层
                           : BuildOsDoubleAcrylic(inner, cr, tint, intensity));    // Win10：双层原生亚克力
                 break;
-            case 2: // 亚克力（Avalonia 11.3 合成材质宿主 → CI 的库 → 系统原生材质）
+            case 2: // 亚克力（Avalonia 11.3 合成材质宿主 → CI 的库 → 系统原生材质；非 Windows 走跨平台画刷路径）
                 card.Background = Brushes.Transparent;
                 card.Child = osBackdrop
-                    ? BuildWinUi11Material(card, inner, 2, tint, intensity, cr)
-                      ?? BuildCompositionMaterial(inner, cr, 2, tint, intensity)
-                      ?? BuildOsNativeBackdrop(inner)   // Win11 DWM 桌面亚克力 / Win10 窗口级亚克力
+                    ? (PortableAcrylic
+                        // 非 Windows：没有 DWM 背板，模糊由窗口 TransparencyLevelHint=AcrylicBlur 提供，
+                        // 卡片内叠 Avalonia 画刷完成官方五层配方的其余部分（与编辑器预览同一套实现）。
+                        ? BuildAcrylic(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 2, intensity))
+                        : BuildWinUi11Material(card, inner, 2, tint, intensity, cr)
+                          ?? BuildCompositionMaterial(inner, cr, 2, tint, intensity)
+                          ?? BuildOsNativeBackdrop(inner))   // Win11 DWM 桌面亚克力 / Win10 窗口级亚克力
                     : BuildAcrylic(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 2, intensity));
                 break;
-            case 3: // 液态玻璃（Apple 折射取向，始终自绘）
+            case 3: // 液态玻璃（macOS 26+ 走 Apple 官方 NSGlassEffectView；其余平台自绘折射/近似）
                 card.Background = Brushes.Transparent;
-                card.Child = BuildLiquidGlass(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 3, intensity), backdropIsRefracted);
+                card.Child = osGlass && FloatScheduleMacGlassHost.TryAttach(card, corner, tintArgb, intensity)
+                    ? inner   // 系统合成器绘制玻璃：卡片零自绘层（不留描边/高光，避免与官方材质叠加）
+                    : BuildLiquidGlass(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 3, intensity), backdropIsRefracted);
                 break;
             case 4: // 古卷（竹简）
                 card.Background = BuildBambooBrush();

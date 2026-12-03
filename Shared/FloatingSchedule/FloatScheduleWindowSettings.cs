@@ -19,6 +19,8 @@ public sealed class FloatScheduleWindowSettings
     public bool RandomTitle { get; set; }
     public bool RandomTitleEnhanced { get; set; }
     public bool PreventCapture { get; set; }
+    /// <summary>不响应外部关闭：子进程窗口忽略 WM_CLOSE / SC_CLOSE 等外部关闭信号（不关闭、不隐藏）；内部退出流程不受影响。</summary>
+    public bool IgnoreExternalClose { get; set; }
     /// <summary>窗口位置（物理像素）。仅初始放置；用户拖拽后由子进程回报、插件写回设置。</summary>
     public int PositionX { get; set; } = 100;
     public int PositionY { get; set; } = 100;
