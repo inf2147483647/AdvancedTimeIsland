@@ -39,6 +39,7 @@ internal sealed class FloatScheduleChildWindow : Window
     bool _trayHidden;                  // 托盘菜单手动隐藏（独立于插件判定；再次点托盘可显示）
     bool _firstDataReceived;
     int _exitRequested;                // 托盘"退出"幂等标记（Command 与 Click 双挂，防止重复处理）
+    bool _allowClose;                  // 内部关闭流程放行标记（不响应外部关闭时仅内部退出可关窗）
 
     // 液态玻璃真折射（路线 B）：抓窗口背后的桌面像素 → 共享折射核心 → 作卡片背景。
     // 刷新只做"换背景"，绝不重建内容树（重建是此前把整表压到 2fps 的根因）。
@@ -103,6 +104,14 @@ internal sealed class FloatScheduleChildWindow : Window
         LayoutUpdated += (_, _) => { RefreshEdgeGeometryOnResize(); ReportCardSizeIfChanged(); };
         Resized += (_, _) => { RefreshEdgeGeometryOnResize(); ReportCardSizeIfChanged(); };
         Activated += (_, _) => { try { if (_snap.ClickThrough) ApplyClickThrough(force: true); else ApplyExStylesSafe(); } catch { } };
+
+        // 【不响应外部关闭】开启后丢弃 WM_CLOSE / SC_CLOSE 等外部关闭信号（不关窗、不隐藏、不退出）；
+        //  内部退出（宿主 Shutdown、托盘退出、跟随启停、自更新）都会先置 _allowClose=true。
+        Closing += (_, e) =>
+        {
+            if (_allowClose) return;
+            if (_snap.IgnoreExternalClose) e.Cancel = true;
+        };
 
         _pipe.MessageReceived += OnPipeMessage;
         _pipe.ConnectedChanged += OnPipeConnectedChanged;
@@ -789,12 +798,16 @@ internal sealed class FloatScheduleChildWindow : Window
     /// <summary>关闭窗口并退出本进程。
     /// exitCode 默认 0；自检发现"已被新版插件淘汰"时传 <see cref="FloatScheduleIpc.ExitCodeSelfUpdate"/>，
     /// 宿主据此识别为计划内重启（不受"意外退出"限频约束）并立刻用新构建重启。</summary>
+    /// <summary>内部退出流程放行关闭（宿主退出经桌面生命周期 Shutdown 关窗时，避免被"不响应外部关闭"拦下）。</summary>
+    public void AllowCloseForExit() => _allowClose = true;
+
     void CloseAndExit(int exitCode = 0)
     {
         // 11.3 合成材质视觉必须在窗口句柄失效前卸载（宿主会按 --corner-radius 重启本进程）
         try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
         StopRenderKeepAlive();
         try { _cts.Cancel(); } catch { }
+        _allowClose = true;
         try { Close(); } catch { }
         Environment.Exit(exitCode);
     }
@@ -894,6 +907,10 @@ internal sealed class FloatScheduleChildWindow : Window
         //  并退出贴边停靠状态（否则贴边逻辑会按"已停靠"把窗口再次滑回屏幕边缘，复位无效）。
         else if (prev.PositionResetStamp != s.PositionResetStamp)
         {
+            // 【托盘隐藏后复位】"复位窗口"的语义是把窗口拉回来：同时解除托盘手动隐藏，
+            //   否则位置虽然复位了但窗口依旧不可见，用户会以为复位没生效。
+            bool wasTrayHidden = _trayHidden;
+            _trayHidden = false;
             try
             {
                 if (_edgeHiddenAv || _edgeAnimating || _edgeDockedAv)
@@ -908,6 +925,7 @@ internal sealed class FloatScheduleChildWindow : Window
                 }
                 Position = new PixelPoint(s.PositionX, s.PositionY);
                 ScheduleEdgeEval();     // 按默认位置重新评估贴边（默认位置不在边缘，不会再次隐藏）
+                if (wasTrayHidden) ApplyEffectiveVisibility();
             }
             catch { }
         }

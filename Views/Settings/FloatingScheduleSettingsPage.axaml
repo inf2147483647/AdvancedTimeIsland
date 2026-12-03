@@ -261,7 +261,7 @@
 
             <!-- 4. 规避拦截（主开关已移入展开部分第一项，折叠栏头只作分组标题） -->
             <compat:CompatSettingsExpander Header="规避拦截（AdvancedTimeIslandFloatScheduleHide）"
-                                           Description="随机窗口名、增强随机与阻止截图等规避弹窗拦截工具的设置">
+                                           Description="随机窗口名、增强随机、阻止截图与不响应外部关闭等规避弹窗拦截工具的设置">
                 <compat:CompatSettingsExpanderItem Content="随机窗口名"
                                                    Description="为了防止弹窗拦截工具把时间表悬浮窗拦截，建议开启此项。">
                     <compat:CompatSettingsExpanderItem.Footer>
@@ -282,6 +282,13 @@
                     <compat:CompatSettingsExpanderItem.Footer>
                         <ToggleSwitch x:Name="PreventCaptureToggle"
                                       IsCheckedChanged="PreventCaptureToggle_Changed" />
+                    </compat:CompatSettingsExpanderItem.Footer>
+                </compat:CompatSettingsExpanderItem>
+                <compat:CompatSettingsExpanderItem Content="不响应外部关闭"
+                                                   Description="开启后，系统或其它程序向悬浮窗发送的关闭信号（WM_CLOSE、Alt+F4 触发的 SC_CLOSE 等）会被忽略，悬浮窗不会关闭或隐藏。任务管理器的“结束任务”等强制终止无法拦截。">
+                    <compat:CompatSettingsExpanderItem.Footer>
+                        <ToggleSwitch x:Name="IgnoreExternalCloseToggle"
+                                      IsCheckedChanged="IgnoreExternalCloseToggle_Changed" />
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
             </compat:CompatSettingsExpander>

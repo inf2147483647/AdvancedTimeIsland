@@ -37,7 +37,6 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     int _previewBackdropMaterial;   // 3=液态玻璃 → 背景层走"真实 SDF 折射"，其余走模糊
     double _bdLeft = double.NaN, _bdTop = double.NaN, _bdW = double.NaN, _bdH = double.NaN, _bdZoom = double.NaN;
     double _zoom = 1.0;
-    bool _suppress;
     // 预览拖动状态
     bool _previewDragging;
     double _dragStartX, _dragStartY, _cardStartX, _cardStartY;
@@ -57,7 +56,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     {
         if (_instance != null)
         {
-            try { _instance.Activate(); } catch { }
+            BringToFront(_instance);
             return;
         }
         var w = new FloatingScheduleAdvancedAppearanceWindow(settings) { Owner = owner };
@@ -67,6 +66,33 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         w.Closed += (_, _) => _instance = null;
         w.Show();
     }
+
+    /// <summary>把已打开的高级外观窗口拉到前台：最小化时先还原，再激活并获得焦点。
+    /// 托盘菜单在独立子进程中弹出，宿主进程此时未必是前台进程，仅 <see cref="Window.Activate"/>
+    /// 会被系统的前台锁拦下（表现为任务栏闪烁但窗口不前置），Windows 上再补一次 Win32 SetForegroundWindow。</summary>
+    private static void BringToFront(Window window)
+    {
+        try
+        {
+            if (window.WindowState == WindowState.Minimized)
+                window.WindowState = WindowState.Normal;
+            if (!window.IsVisible) window.Show();   // 隐藏态兜底；正常显示时不动，避免重复 Show
+            window.Activate();
+            if (OperatingSystem.IsWindows())
+            {
+                var hwnd = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (hwnd != IntPtr.Zero)
+                {
+                    SetForegroundWindow(hwnd);
+                    window.Activate();   // 置前后再激活一次，确保键盘焦点落在窗口内
+                }
+            }
+        }
+        catch { }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     public FloatingScheduleAdvancedAppearanceWindow(PluginSettings? settings)
     {
@@ -385,23 +411,22 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     Control BuildWindowPanel()
     {
         var p = NewExpander("窗口");
+        // 材质全平台可选：亚克力已改为跨平台实现（Avalonia 画刷 + 窗口 AcrylicBlur）；
+        // macOS 26+ 的液态玻璃由 Apple 官方 Liquid Glass（NSGlassEffectView）绘制。
+        bool macGlass = FloatScheduleMacGlassHost.IsSupported;
         p.Items.Add(RowCombo("窗口材质", new[] { "半透明", "云母", "亚克力", "液态玻璃", "古卷（实验性）", "自定义图片" },
-            OperatingSystem.IsWindows() ? (int)_s.FloatingScheduleMaterial : 0, i =>
+            (int)_s.FloatingScheduleMaterial, i =>
             {
                 _s.FloatingScheduleMaterial = (FloatingScheduleMaterialType)i;
             },
-            out var matCombo));
+            out _));
         if (!OperatingSystem.IsWindows())
         {
-            // 云母/亚克力依赖 Windows DWM 合成：非 Windows 禁用材质选择并锁定半透明（与真实悬浮窗一致）
-            matCombo.IsEnabled = false;
-            bool prevSuppress = _suppress;
-            _suppress = true;
-            matCombo.SelectedIndex = 0;
-            _suppress = prevSuppress;
             p.Items.Add(new TextBlock
             {
-                Text = "当前系统不支持窗口材质（云母 / 亚克力依赖 Windows 桌面窗口管理器），已锁定为半透明。",
+                Text = macGlass
+                    ? "本机为 macOS 26+：「液态玻璃」由系统 Liquid Glass（Apple 官方 API）绘制；「亚克力」使用 Avalonia 画刷 + 系统 blur-behind；「云母」依赖 Windows 壁纸采样，在此回退亚克力。"
+                    : "「亚克力」使用 Avalonia 画刷 + 系统 blur-behind，在所有 Avalonia 支持的平台可用；「云母」依赖 Windows 壁纸采样，在此回退亚克力。",
                 FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
             });
         }
@@ -646,9 +671,17 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         var model = BuildPreviewModel();
         FloatScheduleRenderer.ApplyCardStyle(_previewCard, model);
         var (root, _) = FloatScheduleRenderer.Build(model);
-        // 非 Windows 无系统材质合成 → 预览锁定半透明（与真实悬浮窗 FloatingScheduleService.ResolveMaterialAv 一致）
-        int mat = OperatingSystem.IsWindows() ? (int)_s.FloatingScheduleMaterial : 0;
-        if (!_s.EnableExperimentalFeatures && (mat == 4 || mat == 5)) mat = 0;   // 液态玻璃(3) 已转正
+        // 与真实悬浮窗 FloatingScheduleService.ResolveMaterialAv 保持一致：
+        // 亚克力全平台可用（Avalonia 画刷 + 窗口 AcrylicBlur）；云母在不可用平台（非 Windows）回退亚克力；
+        // 液态玻璃仅 macOS 26+ 走系统 Liquid Glass（预览仍用自绘近似）。
+        int mat = (int)_s.FloatingScheduleMaterial;
+        if (!OperatingSystem.IsWindows())
+        {
+            if (mat == 1) mat = 2;
+            if (mat == 4 || mat == 5) mat = 0;
+            if (mat == 3 && !FloatScheduleMacGlassHost.IsSupported) mat = 0;
+        }
+        else if (!_s.EnableExperimentalFeatures && (mat == 4 || mat == 5)) mat = 0;   // 液态玻璃(3) 已转正
         // 背景透卡：云母/亚克力/液态玻璃需要"背后内容"才成立。编辑器是不透明窗口，采不到真实桌面，
         // 故在卡片内裁出"卡片正下方的示例背景"这块，由材质层按材质施加不同模糊（云母轻 / 亚克力中 / 液态玻璃≈0）。
         _previewBackdropMaterial = mat;
@@ -803,7 +836,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     CompatSettingsExpanderItem RowToggle(string label, bool val, Action<bool> set)
     {
         var t = new ToggleSwitch { IsChecked = val };
-        t.IsCheckedChanged += (_, _) => { if (_suppress) return; set(t.IsChecked == true); RebuildPreview(); PersistNow(); };
+        t.IsCheckedChanged += (_, _) => { set(t.IsChecked == true); RebuildPreview(); PersistNow(); };
         return Row(label, t);
     }
 
@@ -814,7 +847,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         var c = new ComboBox { MinWidth = 200 };
         foreach (var it in items) c.Items.Add(it);
         c.SelectedIndex = Math.Clamp(sel, 0, items.Length - 1);
-        c.SelectionChanged += (_, _) => { if (_suppress || c.SelectedIndex < 0) return; set(c.SelectedIndex); RebuildPreview(); PersistNow(); };
+        c.SelectionChanged += (_, _) => { if (c.SelectedIndex < 0) return; set(c.SelectedIndex); RebuildPreview(); PersistNow(); };
         combo = c; return Row(label, c);
     }
 
@@ -833,7 +866,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         };
         n.PropertyChanged += (_, e) =>
         {
-            if (e.Property != NumericUpDown.ValueProperty || _suppress) return;
+            if (e.Property != NumericUpDown.ValueProperty) return;
             if (n.Value is not { } v) return;
             set((double)v);
             PersistNow();
@@ -848,7 +881,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         var tb = new TextBlock { Text = val.ToString("0.##", CultureInfo.InvariantCulture), VerticalAlignment = VerticalAlignment.Center, Width = 48 };
         s.PropertyChanged += (_, e) =>
         {
-            if (e.Property == Slider.ValueProperty) { if (_suppress) return; set(s.Value); tb.Text = s.Value.ToString("0.##", CultureInfo.InvariantCulture); RebuildPreview(); PersistNow(); }
+            if (e.Property == Slider.ValueProperty) { set(s.Value); tb.Text = s.Value.ToString("0.##", CultureInfo.InvariantCulture); RebuildPreview(); PersistNow(); }
         };
         sp.Children.Add(s); sp.Children.Add(tb);
         slider = s; return Row(label, sp);
@@ -872,7 +905,6 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         };
         picker.ColorChanged += (_, _) =>
         {
-            if (_suppress) return;
             set(FloatScheduleRenderer.ToArgb(picker.Color));
             RebuildPreview();
             PersistNow();

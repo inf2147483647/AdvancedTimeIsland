@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿using System;
+﻿﻿﻿﻿﻿﻿﻿﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -1721,6 +1721,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             if (!_allowClose)
             {
                 e.Cancel = true;
+                // 【不响应外部关闭】丢弃 WM_CLOSE / SC_CLOSE 等外部关闭请求：既不关闭也不隐藏。
+                //  内部关闭流程（关闭总开关、切换独立进程、Stop）会先置 _allowClose=true，不受影响。
+                if (_settings.FloatingScheduleIgnoreExternalClose) return;
                 _window.Hide();
                 StopRenderKeepAliveAv();
             }
@@ -5376,7 +5379,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 osBackdrop: FloatScheduleMaterialApplier.SupportsSystemBackdrop(matAv),
                 // 内容内边距内移（材质层需铺满整卡，避免非半透明材质出现空心边框）
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
-                backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3);
+                backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3,
+                // macOS 26+：液态玻璃交给系统 Liquid Glass 绘制（GDI 抓屏折射仅 Windows 可用）
+                osGlass: FloatScheduleMacGlassHost.IsSupported);
             // 材质切换 → 窗口透明级别联动（云母需 Mica、亚克力需 AcrylicBlur）
             ApplyWindowTransparencyAv();
             // 装饰边框（液态玻璃/古卷下强制关）
@@ -5482,11 +5487,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     /// <summary>有效材质：未开启实验性功能时，古卷(4)/自定义图片(5) 回退半透明(0)；
     /// 液态玻璃(3) 已转正，不再受实验性开关限制。
-    /// 非 Windows 系统无 DWM 系统材质合成（云母/亚克力），一律回退半透明(0)。</summary>
+    /// 非 Windows：云母需要系统壁纸采样（Windows 专属）→ 与 Win10 无云母时一致，回退亚克力；
+    /// 亚克力为跨平台实现（Avalonia AcrylicBlur 透明级别 + Avalonia 画刷叠层）；
+    /// 液态玻璃在 macOS 26+ 交给系统 Liquid Glass，其余非 Windows 平台仍回退半透明。</summary>
     private int ResolveMaterialAv()
     {
-        if (!OperatingSystem.IsWindows()) return 0;
         var m = (int)_settings.FloatingScheduleMaterial;
+        if (!OperatingSystem.IsWindows())
+        {
+            if (m == 1) return 2;   // 云母不可用 → 亚克力（与 Win10 的 ResolveOsMaterial 同一规则）
+            if (m == 2) return 2;
+            if (m == 3 && FloatScheduleMacGlassHost.IsSupported) return 3;
+            return 0;
+        }
         if (!_settings.EnableExperimentalFeatures && (m == 4 || m == 5)) return 0;
         return m;
     }
@@ -5511,6 +5524,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void StartGlassTimerAv()
     {
         if (_glassTickerAv != null) return;
+        // 抓屏折射依赖 GDI BitBlt（仅 Windows）；macOS 26+ 由系统 Liquid Glass 接管，其余平台回退近似层。
+        if (!OperatingSystem.IsWindows()) return;
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         // 采样仍在 UI 线程发起、抓帧折射仍在后台线程（见 RefreshGlassBackdropAvAsync）。
         _glassTickerAv = new FloatScheduleHighResTicker(
@@ -5665,6 +5680,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     Task RefreshGlassBackdropAvAsync()
     {
+        if (!OperatingSystem.IsWindows()) return Task.CompletedTask;   // 抓屏折射仅 Windows
         if (_window == null || _containerBorder == null) return Task.CompletedTask;
         if (ResolveMaterialAv() != 3 || !_window.IsVisible) return Task.CompletedTask;
         if (!_glassSampleAllowedAv) return Task.CompletedTask;   // 隐藏 / 过渡动画中：不采样
@@ -5841,6 +5857,21 @@ public class FloatingScheduleService : IHostedService, IDisposable
             var theme = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             if (_window.RequestedThemeVariant != theme) _window.RequestedThemeVariant = theme;
             int m = ResolveMaterialAv();
+            // 【非 Windows】亚克力不依赖 DWM：窗口透明级别改用 Avalonia 自带的 AcrylicBlur（退化顺序
+            //   AcrylicBlur → Blur → Transparent；macOS 走 NSVisualEffectView，其余后端由合成器做 blur-behind），
+            //   卡片内再叠 Avalonia 画刷（tint / 亮度 / 噪声 / 描边，见 FloatScheduleMaterialApplier.BuildAcrylic）。
+            //   其余材质（含 macOS 26+ 的官方 Liquid Glass）保持纯 Transparent。
+            if (!OperatingSystem.IsWindows())
+            {
+                const int PortableAcrylicMode = 3;   // 3 = Avalonia AcrylicBlur（与 Windows 的 0/1/2 不冲突）
+                int portableMode = m == 2 ? PortableAcrylicMode : 0;
+                if (_lastTransparencyModeAv == portableMode) return;
+                _lastTransparencyModeAv = portableMode;
+                _window.TransparencyLevelHint = portableMode == PortableAcrylicMode
+                    ? new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None }
+                    : new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
+                return;
+            }
             // 系统材质背板（云母 / 亚克力）：云母在无云母的系统上由 ResolveOsMaterial 降级为亚克力。
             bool sysBackdrop = FloatScheduleMaterialApplier.SupportsSystemBackdrop(m);
             // 合成背板几何使用物理像素：按窗口缩放把 DIP 圆角换算后写入（须早于首帧渲染读取）。
@@ -5974,6 +6005,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             RandomTitle = _settings.FloatingScheduleRandomTitle,
             RandomTitleEnhanced = _settings.FloatingScheduleRandomTitleEnhanced,
             PreventCapture = _settings.FloatingSchedulePreventCapture,
+            IgnoreExternalClose = _settings.FloatingScheduleIgnoreExternalClose,
             PositionX = _settings.FloatingSchedulePositionX,
             PositionY = _settings.FloatingSchedulePositionY,
             // 上次退出时的卡片尺寸（DIP）：子进程在"Init 已到、模型未到"的空窗期据此撑出占位块

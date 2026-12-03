@@ -75,6 +75,8 @@ internal class FloatScheduleApp : Application
         {
             try
             {
+                // 跟随启停 / 宿主退出属于内部退出：先放行关窗（否则"不响应外部关闭"会拦下 Shutdown 的关窗）
+                MainWindow?.AllowCloseForExit();
                 if (Self?.ApplicationLifetime is ClassicDesktopStyleApplicationLifetime desktop)
                 {
                     desktop.Shutdown();
