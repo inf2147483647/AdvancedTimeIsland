@@ -116,7 +116,9 @@ public enum FloatingScheduleMaterialType
     /// <summary>4 - 古卷（Alpha，实验性）：竹简样式。</summary>
     AncientScroll = 4,
     /// <summary>5 - 自定义图片（实验性）。</summary>
-    CustomImage = 5
+    CustomImage = 5,
+    /// <summary>6 - 视频（WIP）：预留的视频背景材质，尚未实现，当前按半透明呈现。</summary>
+    Video = 6
 }
 
 /// <summary>悬浮窗"高级外观"装饰边框预设。</summary>
@@ -229,6 +231,8 @@ public class PluginSettings : INotifyPropertyChanged
     private bool _floatingScheduleRandomTitleEnhanced = false;
     private bool _floatingSchedulePreventCapture = false;
     private bool _floatingScheduleIgnoreExternalClose = false;
+    private bool _floatingScheduleAntiHide = false;
+    private bool _floatingScheduleProtectHostWindow = false;
     private FloatingScheduleTomorrowShowMode _floatingScheduleTomorrowShowMode = FloatingScheduleTomorrowShowMode.AfterSchool;
     private string _floatingScheduleTomorrowPlaceholderText = "明天没有课程";
     private string _floatingScheduleTodayPlaceholderText = "今天没有课程";
@@ -249,6 +253,7 @@ public class PluginSettings : INotifyPropertyChanged
     private FloatingScheduleGlassCaptureMode _floatingScheduleGlassCaptureMode = FloatingScheduleGlassCaptureMode.GdiBitBlt;
     private bool _floatingScheduleGlassVSync = true;            // 液态玻璃拖动位移与渲染帧同步（位移与背景在同一渲染帧提交）
     private string _floatingScheduleCustomBackgroundPath = "";
+    private string _floatingScheduleCustomVideoPath = "";   // 视频材质：本地视频文件路径（静音 + 循环播放）
     // 边框
     private bool _floatingScheduleBorderEnabled = false;
     private FloatingScheduleBorderPreset _floatingScheduleBorderPreset = FloatingScheduleBorderPreset.PictureFrame;
@@ -1099,6 +1104,41 @@ public class PluginSettings : INotifyPropertyChanged
     }
 
     /// <summary>
+    /// 防隐藏窗口（默认 false）：开启后，每 0.5s 检查真实 HWND，若被外部隐藏（ShowWindow SW_HIDE）、
+    /// 最小化、DWM 遮蔽（DWMWA_CLOAK）或移出屏幕，则自动恢复显示与最近一次健康的位置/尺寸，
+    /// 恢复时使用 SW_SHOWNOACTIVATE 不抢焦点。无法防御进程挂起与 TerminateProcess 强杀。
+    /// </summary>
+    public bool FloatingScheduleAntiHide
+    {
+        get => _floatingScheduleAntiHide;
+        set
+        {
+            if (_floatingScheduleAntiHide != value)
+            {
+                _floatingScheduleAntiHide = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 保护宿主窗口（默认 false）：对 ClassIsland 主窗口套用同一套"防隐藏"检测与恢复
+    /// （可见性被外部置隐藏 / DWM 遮蔽 / 移出屏幕），但不恢复用户主动最小化，也不拦截关闭。
+    /// </summary>
+    public bool FloatingScheduleProtectHostWindow
+    {
+        get => _floatingScheduleProtectHostWindow;
+        set
+        {
+            if (_floatingScheduleProtectHostWindow != value)
+            {
+                _floatingScheduleProtectHostWindow = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>
     /// 显示明天课表模式（不显示 / 放学后显示[默认] / 总是显示 / 无展示课程时显示）。
     /// 参考 ClassIsland 课程表组件的 TomorrowScheduleShowMode：放学后显示 = 当天状态为放学后或当天课表未加载时，
     /// 悬浮窗改为展示明天课表；若明天无课程则显示"明天无课程时的占位符"。
@@ -1150,7 +1190,7 @@ public class PluginSettings : INotifyPropertyChanged
 
     // ==================== 高级外观：窗口 ====================
 
-    /// <summary>窗口材质类型（半透明/云母/亚克力/液态玻璃/古卷/自定义图片）。</summary>
+    /// <summary>窗口材质类型（半透明/云母/亚克力/液态玻璃/古卷/自定义图片/视频）。</summary>
     public FloatingScheduleMaterialType FloatingScheduleMaterial
     {
         get => _floatingScheduleMaterial;
@@ -1266,6 +1306,21 @@ public class PluginSettings : INotifyPropertyChanged
             if (_floatingScheduleCustomBackgroundPath != value)
             {
                 _floatingScheduleCustomBackgroundPath = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>视频材质路径（材质=视频时使用；始终静音播放、自动循环）。
+    /// 格式不受支持 / 文件损坏 / 未选择文件时回退半透明并给出提示。</summary>
+    public string FloatingScheduleCustomVideoPath
+    {
+        get => _floatingScheduleCustomVideoPath;
+        set
+        {
+            if (_floatingScheduleCustomVideoPath != value)
+            {
+                _floatingScheduleCustomVideoPath = value;
                 OnPropertyChanged();
             }
         }

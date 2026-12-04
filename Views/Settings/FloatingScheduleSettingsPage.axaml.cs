@@ -94,6 +94,8 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         EnhancedItem.IsEnabled = s?.FloatingScheduleRandomTitle ?? false;
         PreventCaptureToggle.IsChecked = s?.FloatingSchedulePreventCapture ?? false;
         IgnoreExternalCloseToggle.IsChecked = s?.FloatingScheduleIgnoreExternalClose ?? false;
+        AntiHideToggle.IsChecked = s?.FloatingScheduleAntiHide ?? false;
+        ProtectHostWindowToggle.IsChecked = s?.FloatingScheduleProtectHostWindow ?? false;
 
         IndependentToggle.IsChecked = s?.FloatingScheduleIndependentProcess ?? false;
         RandomNameToggle.IsChecked = s?.FloatingScheduleRandomProcessName ?? false;
@@ -380,7 +382,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         _ => FloatingScheduleHideMode.FollowHost
     };
 
-    // ==================== 4. 规避拦截（随机窗口名 / 增强随机 / 阻止截图 / 不响应外部关闭） ====================
+    // ==================== 4. 规避拦截（随机窗口名 / 增强随机 / 阻止截图 / 不响应外部关闭 / 防隐藏窗口） ====================
     private void RandomTitleToggle_Changed(object? sender, RoutedEventArgs e)
     {
         if (_settings == null) return;
@@ -422,6 +424,18 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
     {
         if (_settings != null)
             _settings.FloatingScheduleIgnoreExternalClose = IgnoreExternalCloseToggle.IsChecked == true;
+    }
+
+    private void AntiHideToggle_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (_settings != null)
+            _settings.FloatingScheduleAntiHide = AntiHideToggle.IsChecked == true;
+    }
+
+    private void ProtectHostWindowToggle_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (_settings != null)
+            _settings.FloatingScheduleProtectHostWindow = ProtectHostWindowToggle.IsChecked == true;
     }
 
     // ==================== 5. 独立进程模式 ====================

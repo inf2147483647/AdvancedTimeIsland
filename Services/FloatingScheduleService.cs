@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿using System;
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -1013,6 +1013,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _timer = null;
         try { _hoverFadeTimer?.Stop(); } catch { }
         _hoverFadeTimer = null;
+        try { _antiHideTimerAv?.Stop(); } catch { }
+        _antiHideTimerAv = null;
         // 【随机窗口名】Stop 停止并释放 1s 随机标题定时器
         try { _randomTitleTimerAv?.Stop(); } catch { }
         _randomTitleTimerAv = null;
@@ -1681,6 +1683,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //  + 重新应用防止截图（affinity 与 HWND 绑定，窗口重建后必须重设）
             ApplyExStylesAv();
             ApplyPreventCaptureAv();
+            // 【防隐藏窗口】50ms 节拍自检（外部 SW_HIDE/最小化/移出屏幕 → 尽快恢复，避免可见闪烁）
+            StartAntiHideTimerAv();
 #endif
             ApplyWindowLayer();
             // 【系统材质背板】DWM / 窗口着色 API 只接受真实 HWND：窗口 Show 出句柄后必须重放一次，
@@ -3046,6 +3050,48 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             catch (Exception ex) { _logger.LogDebug(ex, "ApplyPreventCaptureAv: SetWindowDisplayAffinity 失败（忽略）"); }
         }
+#endif
+    }
+
+    // ==================================== 防隐藏窗口（FloatingScheduleAntiHide）====================================
+    //   外部拦截器关不掉窗口时的下一步是"软屏蔽"：ShowWindow(SW_HIDE) / 最小化 / DWM cloak / 移出屏幕。
+    //   这些操作不经过本进程的 Closing，"不响应外部关闭"挡不住；只能靠真实 HWND 自检后主动恢复。
+    //   以 50ms 节拍自检（单次拦截的不可见时间压到 ≤3 个渲染帧，避免明显闪烁）；守卫内部另有抗频闪冷却
+    //   （2s 内恢复超过 2 次 → 冷却 10s 起、翻倍、上限 60s），宁可暂时不显示也不参与高频亮/灭循环。
+    private FloatScheduleHideGuard? _antiHideGuardAv;
+    private DispatcherTimer? _antiHideTimerAv;
+
+    private void StartAntiHideTimerAv()
+    {
+        if (_antiHideTimerAv != null) return;
+        _antiHideTimerAv = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _antiHideTimerAv.Tick += (_, _) => EnforceAntiHideAv();
+        _antiHideTimerAv.Start();
+    }
+
+    private void EnforceAntiHideAv()
+    {
+#if WINDOWS
+        try
+        {
+            if (!_settings.FloatingScheduleAntiHide || _window == null || !_window.IsVisible) return;
+            var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (hwnd == IntPtr.Zero) return;
+            if (_antiHideGuardAv == null || _antiHideGuardAv.Handle != hwnd)
+                _antiHideGuardAv = new FloatScheduleHideGuard(hwnd);
+            bool restored = _antiHideGuardAv.CheckAndRestore(out var method, out var action);
+            if (method.Length == 0) return;
+            if (restored && action.IndexOf("antistrobe-cooldown", StringComparison.Ordinal) >= 0)
+                _logger.LogWarning("防隐藏窗口：检测到悬浮窗{Method}，已恢复并进入抗频闪冷却（{Action}）", method, action);
+            else if (restored)
+                _logger.LogInformation("防隐藏窗口：检测到悬浮窗{Method}，已恢复（{Action}）", method, action);
+            else if (_antiHideGuardAv.IsCoolingDown)
+                _logger.LogWarning("防隐藏窗口：检测到悬浮窗{Method}；高频拦截触发抗频闪冷却（剩余 {Sec:F0}s），暂不恢复",
+                    method, _antiHideGuardAv.CooldownRemainingMs / 1000.0);
+            else
+                _logger.LogWarning("防隐藏窗口：检测到悬浮窗{Method}，但恢复失败（{Action}）", method, action);
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "EnforceAntiHideAv 失败（忽略）"); }
 #endif
     }
 
@@ -5381,7 +5427,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3,
                 // macOS 26+：液态玻璃交给系统 Liquid Glass 绘制（GDI 抓屏折射仅 Windows 可用）
-                osGlass: FloatScheduleMacGlassHost.IsSupported);
+                osGlass: FloatScheduleMacGlassHost.IsSupported,
+                videoPath: _settings.FloatingScheduleCustomVideoPath);
             // 材质切换 → 窗口透明级别联动（云母需 Mica、亚克力需 AcrylicBlur）
             ApplyWindowTransparencyAv();
             // 装饰边框（液态玻璃/古卷下强制关）
@@ -6006,6 +6053,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             RandomTitleEnhanced = _settings.FloatingScheduleRandomTitleEnhanced,
             PreventCapture = _settings.FloatingSchedulePreventCapture,
             IgnoreExternalClose = _settings.FloatingScheduleIgnoreExternalClose,
+            AntiHide = _settings.FloatingScheduleAntiHide,
             PositionX = _settings.FloatingSchedulePositionX,
             PositionY = _settings.FloatingSchedulePositionY,
             // 上次退出时的卡片尺寸（DIP）：子进程在"Init 已到、模型未到"的空窗期据此撑出占位块
@@ -6024,6 +6072,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             MarginLeft = _settings.FloatingScheduleMarginLeft,
             MarginRight = _settings.FloatingScheduleMarginRight,
             CustomBackgroundPath = _settings.FloatingScheduleCustomBackgroundPath,
+            CustomVideoPath = _settings.FloatingScheduleCustomVideoPath,
             JellyEnabled = _settings.FloatingScheduleJellyEnabled && mat == 3,
             BorderEnabled = borderOn,
             BorderPreset = (int)_settings.FloatingScheduleBorderPreset,

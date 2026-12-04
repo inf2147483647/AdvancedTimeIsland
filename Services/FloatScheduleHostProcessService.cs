@@ -1338,6 +1338,16 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
                     catch (Exception ex) { _logger.LogDebug(ex, "CommandRequested 回调异常（忽略）"); }
                 }
                 break;
+            case FloatScheduleIpcMsgType.Log:
+                var logMsg = FloatScheduleIpc.Deserialize<FloatScheduleLogPayload>(data);
+                if (!string.IsNullOrEmpty(logMsg?.Message))
+                {
+                    if (string.Equals(logMsg.Level, "warn", StringComparison.OrdinalIgnoreCase))
+                        _logger.LogWarning("FloatSchedule 子进程：{Message}", logMsg.Message);
+                    else
+                        _logger.LogInformation("FloatSchedule 子进程：{Message}", logMsg.Message);
+                }
+                break;
         }
     }
 

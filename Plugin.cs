@@ -632,6 +632,8 @@ public class Plugin : PluginBase
         //  以便启动兜底能从容器里取到同一个实例（见下方 KickFloatingScheduleStartFallback）。
         services.AddSingleton<Services.FloatingScheduleService>();
         services.AddHostedService(sp => sp.GetRequiredService<Services.FloatingScheduleService>());
+        // 宿主窗口防隐藏（"规避拦截"里的"保护宿主窗口"）：50ms 自检宿主 HWND，被外部隐藏/移屏时恢复。
+        services.AddHostedService<Services.HostWindowGuardService>();
         KickFloatingScheduleStartFallback();
         services.AddHostedService<StartupDelayService>();
         services.AddHostedService<Services.FontSizeSyncService>();

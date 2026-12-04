@@ -23,6 +23,7 @@ public enum FloatScheduleIpcMsgType
     ExitRequested = 19,  // 用户通过子进程托盘图标选择"退出"：插件据此关闭悬浮时间表且不再自动重启
     Size = 20,       // {Width, Height} 卡片尺寸（DIP）：插件据此记忆"退出时的窗口大小"，供下次空窗期占位
     Command = 21,    // {Action} 子进程托盘菜单命令：插件按 Action 执行打开设置页/切换层级/复位/重启等
+    Log = 22,        // {Level, Message} 子进程诊断日志（如"防隐藏窗口"检测到的具体隐藏方式），由插件写入宿主日志
 }
 
 /// <summary>子进程托盘菜单下发给插件的命令名（与 <see cref="FloatScheduleIpcMsgType.Command"/> 配套）。</summary>
@@ -89,6 +90,14 @@ public sealed class FloatScheduleCommandPayload
     public string? Action { get; set; }
 }
 
+/// <summary>Log 消息体：子进程诊断日志（由插件写入宿主日志，避免子进程 stderr 默认只缓存不落盘）。</summary>
+public sealed class FloatScheduleLogPayload
+{
+    /// <summary>"info" / "warn"。</summary>
+    public string? Level { get; set; }
+    public string? Message { get; set; }
+}
+
 public static class FloatScheduleIpc
 {
     /// <summary>固定命名管道名（服务器=插件进程）。</summary>
@@ -102,8 +111,9 @@ public static class FloatScheduleIpc
     /// 因此**凡是新增/修改快照字段或子进程行为，都必须同步升版本**。
     /// v3：新增 Size 消息（子进程回报卡片尺寸）与快照的 SizeWidth/SizeHeight（空窗期占位尺寸）。
     /// v4：新增 Command 消息（子进程托盘菜单改为完整菜单：打开设置/高级设置/层级/隐藏/复位/重启/退出至内置）。
+    /// v5：新增 Log 消息（子进程诊断日志回传宿主；用于"防隐藏窗口"记录具体隐藏方式）。
     /// </summary>
-    public const int ProtocolVersion = 4;
+    public const int ProtocolVersion = 5;
 
     /// <summary>子进程单实例 Mutex 名（"单实例保护"开启时使用）。</summary>
     public const string SingleInstanceMutexName = @"Global\AdvancedTimeIsland.FloatSchedule.v2";

@@ -24,7 +24,7 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 
 /// <summary>
 /// 把卡片 Border 的背景层按所选材质装配：
-/// 0 半透明(纯色) / 1 云母 / 2 亚克力 / 3 液态玻璃 / 4 古卷(竹简代码纹理) / 5 自定义图片。
+/// 0 半透明(纯色) / 1 云母 / 2 亚克力 / 3 液态玻璃 / 4 古卷(竹简代码纹理) / 5 自定义图片 / 6 视频(静音循环)。
 /// content 为渲染器产出的内容控件，本方法负责把它挂到卡片下。
 /// </summary>
 public static class FloatScheduleMaterialApplier
@@ -82,13 +82,15 @@ public static class FloatScheduleMaterialApplier
     ///   此时材质 3 由系统合成器接管（0 帧、自带镜面高光/折射），卡片侧不叠任何自绘层；
     ///   系统不提供该 API 时（Windows / macOS < 26）一律走原本的自绘折射管线。
     /// </summary>
-    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false)
+    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false, string? videoPath = null)
     {
         var cr = new CornerRadius(Math.Max(0, corner));
         var tint = FloatScheduleRenderer.FromArgb(tintArgb);
         card.CornerRadius = cr;
         // 非液态玻璃：确保窗口里没有残留的系统玻璃视图（macOS 26+ 切换材质时还原 contentView）
         if (material != 3) FloatScheduleMacGlassHost.Detach();
+        // 非视频材质：释放该卡片的视频解码资源（停止解码线程、关闭文件）
+        if (material != 6) FloatScheduleVideoMaterial.Detach(card);
         // 材质层必须铺满整卡（含原 Padding 区域），否则 card.Background=null 时会出现「1px 描边 + 透明空隙 + 内容」的空心框。
         // 做法：card.Padding 归零；内容内边距改由内层容器承载。
         card.Padding = new Thickness(0);
@@ -150,6 +152,22 @@ public static class FloatScheduleMaterialApplier
                 var img = TryImageBrush(imagePath);
                 if (img != null) { card.Background = img; card.Child = inner; }
                 else { card.Background = new SolidColorBrush(tint); card.Child = inner; } // 无效路径回退半透明
+                break;
+            case 6: // 视频（Muted / 循环；格式不支持或文件损坏 → 回退半透明）
+                var videoLayer = FloatScheduleVideoMaterial.Attach(card, videoPath, cr.TopLeft);
+                if (videoLayer != null)
+                {
+                    card.Background = new SolidColorBrush(tint);   // 首帧到达前显示与半透明一致的底色
+                    var videoGrid = new Grid();
+                    videoGrid.Children.Add(videoLayer);
+                    videoGrid.Children.Add(inner);
+                    card.Child = videoGrid;
+                }
+                else
+                {
+                    card.Background = new SolidColorBrush(tint);
+                    card.Child = inner;
+                }
                 break;
             default: // 0 半透明
                 card.Background = new SolidColorBrush(tint);

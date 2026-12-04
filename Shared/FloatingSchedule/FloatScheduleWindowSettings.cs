@@ -21,6 +21,8 @@ public sealed class FloatScheduleWindowSettings
     public bool PreventCapture { get; set; }
     /// <summary>不响应外部关闭：子进程窗口忽略 WM_CLOSE / SC_CLOSE 等外部关闭信号（不关闭、不隐藏）；内部退出流程不受影响。</summary>
     public bool IgnoreExternalClose { get; set; }
+    /// <summary>防隐藏窗口：子进程窗口每 0.5s 自检，被外部隐藏/最小化/遮蔽/移出屏幕时自动恢复。</summary>
+    public bool AntiHide { get; set; }
     /// <summary>窗口位置（物理像素）。仅初始放置；用户拖拽后由子进程回报、插件写回设置。</summary>
     public int PositionX { get; set; } = 100;
     public int PositionY { get; set; } = 100;
@@ -48,7 +50,7 @@ public sealed class FloatScheduleWindowSettings
     public string ExeStamp { get; set; } = "";
 
     // ===== 高级外观：窗口材质 / 边框 / 圆角 / 果冻 / FPS（子进程据此本地应用，插件侧已解析终态）=====
-    /// <summary>材质类型：0半透明 1云母 2亚克力 3液态玻璃 4古卷 5自定义图片。</summary>
+    /// <summary>材质类型：0半透明 1云母 2亚克力 3液态玻璃 4古卷 5自定义图片 6视频（WIP，暂按半透明呈现）。</summary>
     public int Material { get; set; } = 0;
     /// <summary>效果强度（0~1；云母着色膜浓度、亚克力模糊度、液态玻璃折射度）。</summary>
     public double MaterialIntensity { get; set; } = 0.5;
@@ -61,6 +63,8 @@ public sealed class FloatScheduleWindowSettings
     public double MarginRight { get; set; } = 12;
     /// <summary>自定义图片背景路径（材质=5 时子进程按路径自读；空/无效回退半透明）。</summary>
     public string CustomBackgroundPath { get; set; } = "";
+    /// <summary>视频材质路径（材质=6 时子进程按路径自行解码播放；静音 + 循环；空/无效回退半透明）。</summary>
+    public string CustomVideoPath { get; set; } = "";
     /// <summary>果冻效果开关（仅材质=3 液态玻璃生效）。</summary>
     public bool JellyEnabled { get; set; } = false;
     /// <summary>装饰边框开关（材质=3/4 时强制关）。</summary>
