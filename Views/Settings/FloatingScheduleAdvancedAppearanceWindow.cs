@@ -202,9 +202,30 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         }
 
         if (_settings != null) _settings.PropertyChanged += (_, _) => Dispatcher.UIThread.Post(RebuildPreview);
-        Closed += (_, _) => FloatScheduleVideoMaterial.Detach(_previewCard);   // 关闭窗口：停止预览卡片的视频解码
+        // 视频在后台解码线程打开：失败原因/播放中断可能晚于预览构建到达，这里转发到状态行。
+        FloatScheduleVideoMaterial.ErrorReported += OnVideoErrorReported;
+        Closed += (_, _) =>
+        {
+            FloatScheduleVideoMaterial.ErrorReported -= OnVideoErrorReported;
+            FloatScheduleVideoMaterial.Detach(_previewCard);   // 关闭窗口：停止预览卡片的视频解码
+        };
         SwitchPanel(0);
         RebuildPreview();
+    }
+
+    void OnVideoErrorReported(string message)
+    {
+        try
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_settings == null || _videoStatusText == null) return;
+                if ((int)_s.FloatingScheduleMaterial != 6) return;
+                _videoStatusText.Text = "⚠ " + message;
+                _videoStatusText.IsVisible = true;
+            });
+        }
+        catch { }
     }
 
     // ===================== 自制标题栏（宿主「使用系统标题栏」关闭时） =====================
@@ -495,6 +516,14 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             Text = "「视频」材质始终静音播放并自动循环；格式不受支持或文件损坏时自动回退半透明（具体原因见下方状态）。",
             FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
         });
+        if (!OperatingSystem.IsWindows())
+        {
+            p.Items.Add(new TextBlock
+            {
+                Text = "视频材质依赖 Windows Media Foundation，非 Windows 平台不可用（选中后按半透明呈现）。",
+                FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+            });
+        }
         _videoStatusText = new TextBlock { FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, IsVisible = false };
         p.Items.Add(_videoStatusText);
         p.Items.Add(RowToggle("窗口边框", _s.FloatingScheduleBorderEnabled, v => _s.FloatingScheduleBorderEnabled = v));

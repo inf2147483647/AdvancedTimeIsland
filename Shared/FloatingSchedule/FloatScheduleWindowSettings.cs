@@ -50,7 +50,7 @@ public sealed class FloatScheduleWindowSettings
     public string ExeStamp { get; set; } = "";
 
     // ===== 高级外观：窗口材质 / 边框 / 圆角 / 果冻 / FPS（子进程据此本地应用，插件侧已解析终态）=====
-    /// <summary>材质类型：0半透明 1云母 2亚克力 3液态玻璃 4古卷 5自定义图片 6视频（WIP，暂按半透明呈现）。</summary>
+    /// <summary>材质类型：0半透明 1云母 2亚克力 3液态玻璃 4古卷 5自定义图片 6视频（静音 + 循环）。</summary>
     public int Material { get; set; } = 0;
     /// <summary>效果强度（0~1；云母着色膜浓度、亚克力模糊度、液态玻璃折射度）。</summary>
     public double MaterialIntensity { get; set; } = 0.5;

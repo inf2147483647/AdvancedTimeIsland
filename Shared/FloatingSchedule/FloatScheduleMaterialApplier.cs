@@ -154,7 +154,8 @@ public static class FloatScheduleMaterialApplier
                 else { card.Background = new SolidColorBrush(tint); card.Child = inner; } // 无效路径回退半透明
                 break;
             case 6: // 视频（Muted / 循环；格式不支持或文件损坏 → 回退半透明）
-                var videoLayer = FloatScheduleVideoMaterial.Attach(card, videoPath, cr.TopLeft);
+                // 不透明度按卡片底色 alpha 传给视频层：降低不透明度时视频随之变淡、露出底色（与半透明材质一致）。
+                var videoLayer = FloatScheduleVideoMaterial.Attach(card, videoPath, cr.TopLeft, tint.A / 255.0);
                 if (videoLayer != null)
                 {
                     card.Background = new SolidColorBrush(tint);   // 首帧到达前显示与半透明一致的底色

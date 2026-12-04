@@ -29,7 +29,7 @@ public static class FloatScheduleScreenCapture
     public struct RECT { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct BITMAPINFOHEADER
+    internal struct BITMAPINFOHEADER
     {
         public int biSize, biWidth, biHeight;
         public short biPlanes, biBitCount;
@@ -37,10 +37,37 @@ public static class FloatScheduleScreenCapture
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct BITMAPINFO
+    internal struct BITMAPINFO
     {
         public BITMAPINFOHEADER bmiHeader;
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public uint[] bmiColors;
+    }
+
+
+    /// <summary>
+    /// GDI 抓帧资源缓存：内存 DC + 兼容位图 + BITMAPINFO 按尺寸复用。
+    /// 【为什么必须复用】抓帧跑在采样循环里（最高 120Hz），逐帧 CreateCompatibleDC/Bitmap 会让 GDI 句柄
+    ///   与 GC 压力随帧率线性增长，偶发的一次 Gen0 回收就是几十毫秒掉帧（表现为背景"卡一下"）。
+    /// 【线程约定】非线程安全：同一时刻只允许一次抓帧（宿主用 busy 标志串行化）。
+    /// </summary>
+    public sealed class CaptureSession : IDisposable
+    {
+        internal IntPtr _memDc, _bmp, _oldBmp;
+        internal int _w, _h;
+        internal BITMAPINFO _bmi = new() { bmiColors = new uint[4] };
+
+        public void Dispose()
+        {
+            try
+            {
+                if (_memDc != IntPtr.Zero && _bmp != IntPtr.Zero) SelectObject(_memDc, _oldBmp);
+                if (_bmp != IntPtr.Zero) DeleteObject(_bmp);
+                if (_memDc != IntPtr.Zero) DeleteDC(_memDc);
+            }
+            catch { }
+            _memDc = _bmp = _oldBmp = IntPtr.Zero;
+            _w = _h = 0;
+        }
     }
 
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
@@ -58,21 +85,6 @@ public static class FloatScheduleScreenCapture
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
 
-
-    /// <summary>
-    /// 纯抓帧：抓"该窗口所占屏幕区域"到 dst（BGRA，Premul，top-down，长度需 ≥ w*h*4）。
-    /// w/h 为**物理像素**尺寸；位置由 GetWindowRect 取。
-    /// 不做任何捕获亲和性切换（见文件头说明）。
-    /// </summary>
-    public static bool TryCaptureBehindWindow(IntPtr hwnd, byte[] dst, int w, int h)
-    {
-        if (hwnd == IntPtr.Zero || w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
-        if (!GetWindowRect(hwnd, out RECT r)) return false;
-        int cw = r.Right - r.Left, ch = r.Bottom - r.Top;
-        if (cw <= 0 || ch <= 0) return false;
-        // 窗口物理尺寸与请求尺寸不一致时按请求尺寸取左上角（调用方通常已按 DPI 换算，正常应一致）
-        return CaptureRegion(r.Left, r.Top, Math.Min(w, cw), Math.Min(h, ch), dst, w, h);
-    }
 
     /// <summary>取窗口"客户区/窗口矩形"的屏幕物理像素原点（抓帧区域左上角）。</summary>
     public static bool TryGetWindowOrigin(IntPtr hwnd, out int x, out int y)
@@ -163,45 +175,43 @@ public static class FloatScheduleScreenCapture
 
     /// <summary>
     /// 抓屏幕上任意区域到 dst（BGRA，top-down，stride = w*4，长度需 ≥ w*h*4）。
-    /// 这是 GDI 回退路径（BitBlt）—— 单次固定 24ms 左右，仅在 DXGI 不可用时使用。
-    /// 不做任何捕获亲和性切换（见文件头说明）。
+    /// 这是 GDI 路径（BitBlt + GetDIBits）—— 单次毫秒级，仅抓卡片那一小块区域。
+    /// 不做任何捕获亲和性切换（见文件头说明）；GDI 资源由 <paramref name="session"/> 复用。
     /// </summary>
-    public static bool TryCaptureScreenRegion(int x, int y, int w, int h, byte[] dst)
+    public static bool TryCaptureScreenRegion(CaptureSession session, int x, int y, int w, int h, byte[] dst)
     {
-        if (w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
-        return CaptureRegion(x, y, w, h, dst, w, h);
+        if (session == null || w <= 0 || h <= 0 || dst.Length < w * h * 4) return false;
+        return CaptureRegion(session, x, y, w, h, dst);
     }
 
-    static bool CaptureRegion(int x, int y, int w, int h, byte[] dst, int strideW, int strideH)
+    static bool CaptureRegion(CaptureSession s, int x, int y, int w, int h, byte[] dst)
     {
         IntPtr screen = GetDC(IntPtr.Zero);
-        IntPtr mem = CreateCompatibleDC(screen);
-        IntPtr bmp = CreateCompatibleBitmap(screen, strideW, strideH);
-        IntPtr old = SelectObject(mem, bmp);
-        bool ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
-
-        var bmi = new BITMAPINFO
+        if (screen == IntPtr.Zero) return false;
+        try
         {
-            bmiHeader = new BITMAPINFOHEADER
+            if (s._memDc == IntPtr.Zero) s._memDc = CreateCompatibleDC(screen);
+            if (s._memDc == IntPtr.Zero) return false;
+            // 尺寸变化才重建位图（采样尺寸稳定时全程复用同一套 GDI 对象）
+            if (s._bmp == IntPtr.Zero || s._w != w || s._h != h)
             {
-                biSize = 40, biWidth = strideW, biHeight = -strideH, biPlanes = 1, biBitCount = 32,
-                biCompression = 0, biSizeImage = strideW * strideH * 4,
-            },
-            bmiColors = new uint[4],
-        };
-        var tmp = new byte[strideW * strideH * 4];
-        int got = GetDIBits(mem, bmp, 0, (uint)strideH, tmp, ref bmi, 0);
+                if (s._bmp != IntPtr.Zero) { SelectObject(s._memDc, s._oldBmp); DeleteObject(s._bmp); s._bmp = IntPtr.Zero; }
+                s._bmp = CreateCompatibleBitmap(screen, w, h);
+                if (s._bmp == IntPtr.Zero) { s._w = s._h = 0; return false; }
+                s._oldBmp = SelectObject(s._memDc, s._bmp);
+                s._w = w; s._h = h;
+            }
+            if (!BitBlt(s._memDc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT)) return false;
 
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
-        ReleaseDC(IntPtr.Zero, screen);
-
-        if (got <= 0) return false;
-        // 抓到的整块贴回 dst（只取有效区，避免越界；未覆盖到的部分保持原值）
-        for (int row = 0; row < Math.Min(strideH, got); row++)
-            Buffer.BlockCopy(tmp, row * strideW * 4, dst, row * strideW * 4, strideW * 4);
-        return true && ok;
+            s._bmi.bmiHeader = new BITMAPINFOHEADER
+            {
+                biSize = 40, biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32,
+                biCompression = 0, biSizeImage = w * h * 4,
+            };
+            // 直接写进调用方的复用缓冲：不再分配临时数组、不再多一次整幅拷贝
+            return GetDIBits(s._memDc, s._bmp, 0, (uint)h, dst, ref s._bmi, 0) > 0;
+        }
+        finally { ReleaseDC(IntPtr.Zero, screen); }
     }
 
     /// <summary>在任意线程上做纯计算：把已抓到的背景缓冲折射成卡片背景（不碰 UI 对象）。</summary>

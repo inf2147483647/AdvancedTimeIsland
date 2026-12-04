@@ -3,8 +3,10 @@
 //   由 FloatScheduleVideoView 在卡片背景层按 UniformToFill 绘制（圆角裁切与卡片一致）。
 // 静音：解码器只选视频流，音频流不参与解码。
 // 循环：读到末尾自动回开头继续播放。
-// 异常：不支持格式 / 文件损坏 / 无解码器 / 非 Windows → Attach 返回 null，调用方回退半透明；
-//   播放中途出错只停在该帧（保留最后一帧），不会把异常抛到 UI 线程。
+// 线程：解码器在独立后台线程 + MTA 上创建与读取（不占用 UI 线程；打开慢文件也不卡界面）。
+// 暂停：窗口隐藏 / 贴边滑出时暂停解码（不消耗 CPU），恢复显示时从当前帧继续。
+// 异常：不支持格式 / 文件损坏 / 无解码器 / 非 Windows → 视频层留空、卡片回退半透明，
+//   失败原因经 ErrorReported 通知界面；播放中途出错只停在该帧（保留最后一帧），不会把异常抛到 UI 线程。
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -36,16 +38,15 @@ public static class FloatScheduleVideoMaterial
     {
         public string Path = "";
         public Player? Player;
-        /// <summary>该路径已判定失败：不重复尝试（悬浮窗每 5s 重建一次内容树，避免反复解析坏文件）。</summary>
-        public bool Failed;
     }
 
     /// <summary>
     /// 为卡片附上视频层：成功返回绘制层控件（由调用方叠在内容之下），失败返回 null（调用方回退半透明）。
     /// 同一个卡片 + 同一路径会复用同一个播放器（重建内容树不重新打开文件、不重启播放）。
-    /// 打开是同步的（本地文件毫秒级），且只在材质/路径变化时发生一次。
+    /// 打开在后台解码线程完成（不阻塞 UI）；<paramref name="opacity"/> 取卡片不透明度（0~1），
+    /// 让视频与半透明底色按同一比例混合（降低不透明度时视频随之变淡，露出底色）。
     /// </summary>
-    public static Control? Attach(Border card, string? path, double cornerRadius)
+    public static Control? Attach(Border card, string? path, double cornerRadius, double opacity = 1)
     {
         if (!IsSupported)
         {
@@ -67,22 +68,16 @@ public static class FloatScheduleVideoMaterial
             session.Player?.Dispose();
             session.Player = null;
             session.Path = full;
-            session.Failed = false;
         }
-        if (session.Player == null)
-        {
-            if (session.Failed) return null;
-            var player = Player.TryCreate(full, out var error);
-            if (player == null)
-            {
-                session.Failed = true;
-                ReportError(error ?? "视频加载失败，已回退半透明");
-                return null;
-            }
-            session.Player = player;
-            LastError = null;
-        }
-        return session.Player.CreateView(Math.Max(0, cornerRadius));
+        session.Player ??= Player.Create(full);
+        return session.Player.CreateView(Math.Max(0, cornerRadius), Math.Clamp(opacity, 0, 1));
+    }
+
+    /// <summary>暂停 / 恢复该卡片的视频解码（窗口隐藏、贴边滑出时暂停；恢复显示时继续）。</summary>
+    public static void SetPaused(Border? card, bool paused)
+    {
+        if (card == null) return;
+        if (Sessions.TryGetValue(card, out var session)) session.Player?.SetPaused(paused);
     }
 
     /// <summary>释放该卡片的视频资源（材质切走 / 窗口关闭时调用）。</summary>
@@ -108,7 +103,7 @@ public static class FloatScheduleVideoMaterial
 
     sealed class Player : IDisposable
     {
-        readonly FloatScheduleVideoReader _reader;
+        readonly string _path;
         readonly CancellationTokenSource _cts = new();
         readonly ManualResetEventSlim _stopped = new(false);
         readonly object _gate = new();
@@ -117,26 +112,27 @@ public static class FloatScheduleVideoMaterial
         WriteableBitmap? _bitmap;
         FloatScheduleVideoView? _view;
         int _disposed;
+        volatile bool _paused;
 
-        Player(FloatScheduleVideoReader reader) => _reader = reader;
+        Player(string path) => _path = path;
 
-        public static Player? TryCreate(string path, out string? error)
+        public static Player Create(string path)
         {
-            var reader = FloatScheduleVideoReader.TryOpen(path, out error);
-            if (reader == null) return null;
-            var p = new Player(reader);
+            var p = new Player(path);
             p.Start();
             return p;
         }
 
-        public Control CreateView(double cornerRadius)
+        public Control CreateView(double cornerRadius, double opacity)
         {
-            var view = new FloatScheduleVideoView(cornerRadius);
+            var view = new FloatScheduleVideoView(cornerRadius) { Opacity = opacity };
             _view = view;
             var bmp = _bitmap;
             if (bmp != null) view.SetFrame(bmp);
             return view;
         }
+
+        public void SetPaused(bool paused) => _paused = paused;
 
         void Start()
         {
@@ -144,16 +140,33 @@ public static class FloatScheduleVideoMaterial
             t.Start();
         }
 
-        /// <summary>解码 + 按帧时间戳节拍（避免解码快于实时导致"快进"）。异常一律收敛为"停在此帧"。</summary>
+        /// <summary>解码线程：自行初始化 COM(MTA) → 打开文件 → 按帧时间戳节拍逐帧提交。异常一律收敛为"停在此帧"。</summary>
         void Loop()
         {
+            bool comInit = false;
+            FloatScheduleVideoReader? reader = null;
             try
             {
+                comInit = Mf.CoInitializeEx(IntPtr.Zero, Mf.COINIT_MULTITHREADED) >= 0;
+                reader = FloatScheduleVideoReader.TryOpen(_path, out var error);
+                if (reader == null)
+                {
+                    ReportError(error ?? "视频加载失败，已回退半透明");
+                    return;
+                }
+                LastError = null;
+
                 var clock = Stopwatch.StartNew();
                 long baseTs = -1;
                 while (!_cts.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
                 {
-                    var result = _reader.ReadFrame(out var frame, out long ts);
+                    // 窗口不可见：暂停解码（睡 80ms 轮询，取消/恢复都能在 80ms 内响应）
+                    if (_paused)
+                    {
+                        if (_cts.Token.WaitHandle.WaitOne(80)) break;
+                        continue;
+                    }
+                    var result = reader.ReadFrame(out var frame, out long ts);
                     if (result == FloatScheduleVideoReadResult.Error)
                     {
                         ReportError("视频解码中断（文件可能已损坏或格式不受支持），已停在最后一帧");
@@ -161,9 +174,14 @@ public static class FloatScheduleVideoMaterial
                     }
                     if (result == FloatScheduleVideoReadResult.EndOfStream)
                     {
-                        if (!_reader.SeekToStart())
+                        // 循环：直接重新打开文件（比依赖 Source Reader 的 SetCurrentPosition 更可靠——
+                        //   部分解码器/容器对"回到起点"的 PROPVARIANT 语义支持不一致，会停在末尾或跳到错误位置）。
+                        try { reader.Dispose(); } catch { }
+                        reader = FloatScheduleVideoReader.TryOpen(_path, out var reopenError);
+                        if (reader == null)
                         {
-                            break;   // 不支持 seek 的源：播一遍后停在最后一帧
+                            ReportError(reopenError ?? "视频循环重播失败，已停在最后一帧");
+                            break;
                         }
                         baseTs = -1;
                         clock.Restart();
@@ -181,13 +199,13 @@ public static class FloatScheduleVideoMaterial
                     double wait = dueMs - elapsed;
                     if (wait < -500)
                     {
-                        // 解码明显落后（大分辨率 / 慢盘）：重新对齐时间基准，避免越播越慢
+                        // 解码明显落后（大分辨率 / 慢盘 / 刚从暂停恢复）：重新对齐时间基准，避免越播越慢
                         baseTs = ts;
                         clock.Restart();
                         wait = 0;
                     }
                     if (wait > 1 && _cts.Token.WaitHandle.WaitOne((int)Math.Min(wait, 500))) break;
-                    Submit(frame, _reader.Width, _reader.Height);
+                    Submit(frame, reader.Width, reader.Height);
                 }
             }
             catch (Exception ex)
@@ -196,7 +214,8 @@ public static class FloatScheduleVideoMaterial
             }
             finally
             {
-                try { _reader.Dispose(); } catch { }
+                try { reader?.Dispose(); } catch { }
+                if (comInit) { try { Mf.CoUninitialize(); } catch { } }
                 _stopped.Set();
             }
         }
@@ -234,7 +253,9 @@ public static class FloatScheduleVideoMaterial
                 if (_bitmap == null || _bitmap.PixelSize.Width != w || _bitmap.PixelSize.Height != h)
                 {
                     old = _bitmap;
-                    _bitmap = new WriteableBitmap(new PixelSize(w, h), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+                    // AlphaFormat.Opaque：视频帧没有有效 alpha（解码器常填 0），按不透明处理，
+                    // 省掉原先逐像素写 255 的整帧遍历（1080p 每帧约 200 万次写入，全部压在 UI 线程）。
+                    _bitmap = new WriteableBitmap(new PixelSize(w, h), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
                 }
                 using (var fb = _bitmap.Lock())
                 {
@@ -245,12 +266,6 @@ public static class FloatScheduleVideoMaterial
                         {
                             for (int y = 0; y < h; y++)
                                 Buffer.MemoryCopy(src + y * srcRow, (byte*)fb.Address + y * fb.RowBytes, fb.RowBytes, srcRow);
-                            // 视频 RGB32 的 Alpha 通道未定义（常为 0）：强制不透明，否则预乘后整块透明
-                            for (int y = 0; y < h; y++)
-                            {
-                                byte* row = (byte*)fb.Address + y * fb.RowBytes;
-                                for (int x = 0; x < w; x++) row[x * 4 + 3] = 255;
-                            }
                         }
                     }
                 }
@@ -267,11 +282,11 @@ public static class FloatScheduleVideoMaterial
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
             try { _cts.Cancel(); } catch { }
+            _paused = false;   // 让暂停中的循环尽快看到取消标记
             // 不在 UI 线程等解码线程：后台等待它自行释放（读取循环每帧都会检查取消标记）
             _ = System.Threading.Tasks.Task.Run(() =>
             {
                 try { _stopped.Wait(5000); } catch { }
-                try { _reader.Dispose(); } catch { }
             });
         }
     }

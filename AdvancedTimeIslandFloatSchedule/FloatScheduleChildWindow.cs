@@ -114,6 +114,8 @@ internal sealed class FloatScheduleChildWindow : Window
             if (_allowClose) return;
             if (_snap.IgnoreExternalClose) e.Cancel = true;
         };
+        // 视频材质：窗口真正关闭时停止解码线程并释放文件（避免后台线程继续解码）。
+        Closed += (_, _) => FloatScheduleVideoMaterial.Detach(_card);
 
         // 【防隐藏窗口】外部拦截器关不掉窗口时会改为"软屏蔽"：SW_HIDE / 最小化 / DWM cloak / 移出屏幕。
         //  这些都不经过 Closing，只能自检真实 HWND 后主动恢复（恢复用 SW_SHOWNOACTIVATE 不抢焦点）。
@@ -331,7 +333,7 @@ internal sealed class FloatScheduleChildWindow : Window
     //   "窗口位置 → 采样换图" → 位移帧与渲染帧严格一一对应，两者落在同一合成帧。
     //   代价：固定的 1 帧延迟；不阻塞任何线程、无后台线程、无跨线程 Post。
     FloatScheduleRenderFrameSync? _glassVSyncPacer;
-    bool _glassCommitPending;   // 拖动期间"已采样完成、尚未换图"的背景：并入同一渲染帧一起提交（与位移同帧）
+    volatile bool _glassCommitPending;   // 采样线程置位、渲染帧钩子消费：必须 volatile，否则最坏情况下晚一帧才看到
     long _glassFrameSyncSession;   // 拖动会话号：作废上一次拖动遗留的异步"位置提交"任务
 
     bool IsGlassVSyncActive() => _glassVSyncPacer is { IsRunning: true };
@@ -370,11 +372,11 @@ internal sealed class FloatScheduleChildWindow : Window
         bool hasCommit = _glassCommitPending;
         if (!hasPos && !hasCommit) return;
 
-        // ① 内容：渲染前写入（采样换图）
+        // ① 内容：渲染前写入（采样换图）——走完整提交流程，尺寸校验/材质重套与 Post 路径一致
         if (hasCommit)
         {
             _glassCommitPending = false;
-            _glass.Commit();
+            CommitGlassBackdrop();
         }
 
         // ② 位置：排到本帧渲染提交之后（Background < Render）；用会话号作废上一次拖动的遗留任务
@@ -409,7 +411,7 @@ internal sealed class FloatScheduleChildWindow : Window
         if (_glassCommitPending)
         {
             _glassCommitPending = false;
-            _glass.Commit();     // 采样已完成的新背景：并入本渲染帧（与窗口位置同帧 → 不抖）
+            CommitGlassBackdrop();     // 采样已完成的新背景：并入本渲染帧（与窗口位置同帧 → 不抖）
         }
     }
 
@@ -540,7 +542,11 @@ internal sealed class FloatScheduleChildWindow : Window
             RequestGlassParamResync();
             return;
         }
-        Dispatcher.UIThread.Post(CommitGlassBackdrop, DispatcherPriority.Render);
+        // 【提交时机】拖动中且位移帧同步开启时，不在后台线程抢调度：Post 与渲染器自身的排队顺序无保证，
+        //   新帧只需晚到几毫秒就会错过本帧渲染、白等一整帧。这里只置"待换图"标记，
+        //   由渲染帧钩子（渲染之前同步回调）在当前帧里拉取最新一帧，与窗口位置同帧上屏。
+        if (_dragActive && IsGlassVSyncActive()) _glassCommitPending = true;
+        else Dispatcher.UIThread.Post(CommitGlassBackdrop, DispatcherPriority.Render);
     }
 
     long _glassParamResyncTick;   // 上次因抓帧被拒而回头同步采样参数的节拍（限频）
@@ -583,7 +589,10 @@ internal sealed class FloatScheduleChildWindow : Window
             }
             // 【直接换图，不再排队等渲染帧】采样已在后台线程完成，本回调以 Render 优先级投递
             // （渲染前执行）→ 本帧即被采纳；再经 pacer 排队只会平白多等一整帧（16.7~33ms）。
-            _glass.Commit(); PingRenderKeepAlive();
+            // 没有新帧（渲染帧钩子刚取走 / 采样尚未完成）时这里是零开销返回。
+            if (!_glass.Commit()) return;
+            _glassCommitPending = false;
+            PingRenderKeepAlive();
             // 内容"有/无"翻转时重建一次模型：初始化时材质按"还没有折射内容"套的是近似路径，
             // 只有重建后 backdropIsRefracted 才会变 true（以前要等拖动触发才"加载满血"）。
             bool needApply = _glass.NeedsApply;
@@ -760,7 +769,7 @@ internal sealed class FloatScheduleChildWindow : Window
                             StopInitTimeoutGuard();
                             StopStartupGuard();
                             StopReconnectGuard();
-                            if (EffectiveVisible) { try { Show(); } catch { } ApplyWindowLayer(); ArmPositionReportingAfterSettle(); PingRenderKeepAlive(); ResumeGlassSampling(); }
+                            if (EffectiveVisible) { try { Show(); } catch { } ApplyWindowLayer(); ArmPositionReportingAfterSettle(); PingRenderKeepAlive(); ResumeGlassSampling(); FloatScheduleVideoMaterial.SetPaused(_card, false); }
                             // 托盘图标（原生 Win32 实现，独立于本窗口，无需等待窗口就绪）
                             try { FloatScheduleApp.Self?.EnsureTrayIcon(); } catch { }
                         }
@@ -1052,6 +1061,13 @@ internal sealed class FloatScheduleChildWindow : Window
                 Math.Round(_snap.MaterialIntensity, 3), Math.Round(_snap.CornerRadius, 3));
             if (_backdropSig == sig) return;
             _backdropSig = sig;
+            // 非云母/亚克力（半透明 / 液态玻璃 / 古卷 / 图片 / 视频）→ 确保没有残留的合成材质视觉，
+            //   否则切到视频后旧的模糊背板仍留在交换链下方（视频半透明时会透出那层模糊）。
+            if (!sysBackdrop)
+            {
+                try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
+                FloatScheduleMaterialApplier.ResetMaterialAttached();
+            }
             // 【对齐 ClassIsland】云母/亚克力优先复用宿主同款 CompositionMaterial.Avalonia：
             //   该库自行打开 DWMWA_USE_HOSTBACKDROPBRUSH 并注入合成笔刷，不能再叠 DWM 系统背板 / 窗口级亚克力。
             if (materialPath)
@@ -1102,6 +1118,7 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             if (EffectiveVisible)
             {
+                FloatScheduleVideoMaterial.SetPaused(_card, false);   // 视频材质：恢复解码
                 // 入场：窗口先以"完全移出 + 透明"状态显示，再滑入 + 淡入
                 if (!StartHideShow(false))
                 {
@@ -1113,6 +1130,7 @@ internal sealed class FloatScheduleChildWindow : Window
             }
             else
             {
+                FloatScheduleVideoMaterial.SetPaused(_card, true);    // 视频材质：不可见时暂停解码（省 CPU）
                 // 退场：播内容位移 + 淡化的过渡动画，动画结束后才真正 Hide()
                 if (!StartHideShow(true))
                 {
@@ -1336,6 +1354,7 @@ internal sealed class FloatScheduleChildWindow : Window
                 _edgeSlideOutPending = false;
             }
             try { Hide(); } catch { }
+            FloatScheduleVideoMaterial.SetPaused(_card, true);   // 视频材质：窗口隐藏后暂停解码
             StopRenderKeepAlive();   // 窗口隐藏：停止渲染帧保温（重新显示时再挂上）
             // 隐藏后再复位：窗口位置回到用户放置位、内容恢复完全可见、进度归零
             //（必须仍在"动画进行中"标志下执行，否则位置变化会被上报给插件持久化）
@@ -1351,6 +1370,7 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             _hiddenByAnim = false;
             RestoreInteraction();   // 动画结束：按点击穿透设置恢复交互
+            FloatScheduleVideoMaterial.SetPaused(_card, false);   // 视频材质：已回到可见位，恢复解码
             ResumeGlassSampling();  // 已滑回用户放置位：放行采样并立刻补采一帧
         }
         _hideAnimActive = false;
@@ -1918,7 +1938,7 @@ internal sealed class FloatScheduleChildWindow : Window
         _dragPointer = null;
         StopGlassVSync();   // 位移帧同步：拖动结束即停渲染帧节拍，此后不会再有节拍回调插入
         PingRenderKeepAlive();   // 松手：让落位与收尾绘制走完再睡
-        if (_glassCommitPending) { _glassCommitPending = false; _glass.Commit(); }   // 未提交的采样帧直接落地
+        if (_glassCommitPending) { _glassCommitPending = false; CommitGlassBackdrop(); }   // 未提交的采样帧直接落地
         try
         {
             if (_dragPendingValid) { Position = _dragPendingPos; _dragPendingValid = false; }
@@ -2431,6 +2451,7 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             _edgeAnimating = false;
             _edgeHiddenAv = willBeHidden;
+            FloatScheduleVideoMaterial.SetPaused(_card, willBeHidden);   // 视频材质：贴边滑出到屏外时暂停解码
             return;
         }
         _edgeAnimFrom = from;
@@ -2456,6 +2477,7 @@ internal sealed class FloatScheduleChildWindow : Window
                 _edgeHoverTicks = 0;
                 _edgeHoverLastIn = !_edgeAnimWillHide;
                 _edgeAnimating = false;
+                FloatScheduleVideoMaterial.SetPaused(_card, _edgeAnimWillHide);   // 视频材质：滑出屏外时暂停解码
                 return;
             }
             double eased = 1 - Math.Pow(1 - t, 3);
@@ -2467,7 +2489,7 @@ internal sealed class FloatScheduleChildWindow : Window
         }
         catch
         {
-            try { StopEdgeSlideTimer(); Position = _edgeAnimTarget; _edgeHiddenAv = _edgeAnimWillHide; } catch { }
+            try { StopEdgeSlideTimer(); Position = _edgeAnimTarget; _edgeHiddenAv = _edgeAnimWillHide; FloatScheduleVideoMaterial.SetPaused(_card, _edgeAnimWillHide); } catch { }
             _edgeAnimating = false;
         }
     }
