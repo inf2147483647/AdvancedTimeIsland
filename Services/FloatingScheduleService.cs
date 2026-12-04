@@ -1034,6 +1034,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         //  SettingsService 是宿主 singleton，若插件实例作为 PropertyChanged.target 被它持有，插件/悬浮窗会在关闭开关后无法 GC。
         DetachHostSettingsSubscriptionAv();
         // （重置方案A → 系统原生拖拽在窗口销毁时由系统自动释放，不需要手动清理；此处只做收尾）
+        FloatScheduleVideoMaterial.Detach(_containerBorder);   // 视频材质：停止解码线程并释放文件
         try { _window?.Close(); } catch { }
         _window = null;
         // 窗口已销毁：释放 WindowStylesCallback 委托引用并清挂钩标记，下次建窗时重新挂载
@@ -1809,6 +1810,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             try { _window.Show(); } catch { }
         }
+        FloatScheduleVideoMaterial.SetPaused(_containerBorder, false);   // 视频材质：恢复解码
         PingRenderKeepAliveAv();   // 显示：画面刚变化，唤醒按需渲染保温
         ApplyWindowLayer();
     }
@@ -1816,6 +1818,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void HideWindow()
     {
         _glassSampleAllowedAv = false;   // 窗口不可见：停止液态玻璃采样（恢复显示并稳定后再放行）
+        FloatScheduleVideoMaterial.SetPaused(_containerBorder, true);   // 视频材质：窗口不可见时暂停解码（省 CPU）
         try { _window?.Hide(); } catch { }
         StopRenderKeepAliveAv();   // 窗口隐藏：无需再保温（重新显示时由 ShowWindow 重新挂上）
     }
@@ -2440,7 +2443,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _dragPointerAv = null;
         StopGlassVSyncAv();   // 位移帧同步：拖动结束即停渲染帧节拍，此后不会再有节拍回调插入
         PingRenderKeepAliveAv();   // 松手：让落位与收尾绘制走完再睡
-        if (_glassCommitPendingAv) { _glassCommitPendingAv = false; _glassAv.Commit(); }   // 未提交的采样帧直接落地
+        if (_glassCommitPendingAv) { _glassCommitPendingAv = false; CommitGlassBackdropAv(); }   // 未提交的采样帧直接落地
 
         // 【果冻效果】松手收尾（放在 _window 判空之前：即便窗口已销毁也要把形变复位，避免下次显示带着拉伸）。
         //   启用且确有形变 → 交给 144Hz 定时器跑欠阻尼弹簧（收敛后由 EndJellySizingAv 还原窗口尺寸/位置）；
@@ -2805,6 +2808,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             DetachTopmostRefreshAv();
             try { _randomTitleTimerAv?.Stop(); } catch { }
             HideWindow();
+            FloatScheduleVideoMaterial.Detach(_containerBorder);   // 视频材质：窗口销毁前停止解码
             if (_window != null)
             {
                 _allowClose = true;
@@ -3636,6 +3640,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 已在目标位：直接落状态，不起动画
             _edgeAnimatingAv = false;
             _edgeHiddenAv = willBeHidden;
+            FloatScheduleVideoMaterial.SetPaused(_containerBorder, willBeHidden);   // 视频材质：滑出到屏外时暂停解码
             return;
         }
         _edgeAnimFromAv = from;
@@ -3669,6 +3674,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _edgeHoverTicksAv = 0;
                 _edgeHoverLastInAv = !_edgeAnimWillHideAv;  // 滑出后按"光标不在条内"起算，滑回后按"在窗口内"起算
                 _edgeAnimatingAv = false;
+                FloatScheduleVideoMaterial.SetPaused(_containerBorder, _edgeAnimWillHideAv);   // 视频材质：滑出屏外时暂停解码
                 return;
             }
             double eased = 1 - Math.Pow(1 - t, 3);   // CubicEaseOut
@@ -3681,7 +3687,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "贴边滑入/滑出动画异常，直接落到目标位置。");
-            try { StopEdgeSlideTimerAv(); _window.Position = _edgeAnimTargetAv; _edgeHiddenAv = _edgeAnimWillHideAv; } catch { }
+            try { StopEdgeSlideTimerAv(); _window.Position = _edgeAnimTargetAv; _edgeHiddenAv = _edgeAnimWillHideAv; FloatScheduleVideoMaterial.SetPaused(_containerBorder, _edgeAnimWillHideAv); } catch { }
             _edgeAnimatingAv = false;
         }
     }
@@ -5596,7 +5602,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   这样位置不会抢在内容之前一个 vblank 生效，两者落在同一合成帧 → 抵消那 1 帧的位移/背景错位。
     //   代价：不阻塞任何线程、无后台线程；相对"立即提交"最多晚一帧（与内容同步）。
     FloatScheduleRenderFrameSync? _glassVSyncPacerAv;
-    bool _glassCommitPendingAv;   // 拖动期间"已采样完成、尚未换图"的背景：并入同一渲染帧一起提交（与位移同帧）
+    volatile bool _glassCommitPendingAv;   // 采样线程置位、渲染帧钩子消费：必须 volatile，否则最坏情况下晚一帧才看到
     long _glassFrameSyncSessionAv;   // 拖动会话号：作废上一次拖动遗留的异步"位置提交"任务
 
     bool IsGlassVSyncActiveAv() => _glassVSyncPacerAv is { IsRunning: true };
@@ -5636,11 +5642,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         bool hasCommit = _glassCommitPendingAv;
         if (!hasPos && !hasCommit) return;
 
-        // ① 内容：渲染前写入（采样换图）
+        // ① 内容：渲染前写入（采样换图）——走完整提交流程，尺寸校验/材质重套与 Post 路径一致
         if (hasCommit)
         {
             _glassCommitPendingAv = false;
-            _glassAv.Commit();
+            CommitGlassBackdropAv();
         }
 
         // ② 位置：排到本帧渲染提交之后（Background < Render）；用会话号作废上一次拖动的遗留任务
@@ -5678,7 +5684,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (_glassCommitPendingAv)
         {
             _glassCommitPendingAv = false;
-            _glassAv.Commit();      // 采样已完成的新背景：并入本渲染帧（与窗口位置同帧 → 不抖）
+            CommitGlassBackdropAv();      // 采样已完成的新背景：并入本渲染帧（与窗口位置同帧 → 不抖）
         }
     }
 
@@ -5812,7 +5818,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
             RequestGlassParamResyncAv();
             return;
         }
-        Dispatcher.UIThread.Post(CommitGlassBackdropAv, DispatcherPriority.Render);
+        // 【提交时机】拖动中且位移帧同步开启时，不在后台线程抢调度：Post 与渲染器自身的排队顺序无保证，
+        //   新帧只需晚到几毫秒就会错过本帧渲染、平白多等一整帧。这里只置"待换图"标记，
+        //   由渲染帧钩子（渲染之前同步回调）在当前帧里拉取最新一帧，与窗口位置同帧上屏。
+        if (_dragActiveAv && IsGlassVSyncActiveAv()) _glassCommitPendingAv = true;
+        else Dispatcher.UIThread.Post(CommitGlassBackdropAv, DispatcherPriority.Render);
     }
 
     long _glassParamResyncTickAv;   // 上次因抓帧被拒而回头同步采样参数的节拍（限频，避免与节拍器互相空转）
@@ -5864,7 +5874,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 【直接换图，不再排队等渲染帧】采样已在后台线程完成，本回调又是以 Render 优先级投递的
             // （会在当前渲染帧之前执行）→ 本帧就会被采纳。再丢给 pacer 排队只会平白多等一整帧
             // （16.7~33ms），用户实测到的 50~70ms 滞后里就有这一份。
-            _glassAv.Commit(); PingRenderKeepAliveAv();
+            // 没有新帧（渲染帧钩子刚取走 / 采样尚未完成）时这里是零开销返回。
+            if (!_glassAv.Commit()) return;
+            _glassCommitPendingAv = false;
+            PingRenderKeepAliveAv();
             // 内容"有/无"发生翻转时必须重建一次模型：初始化时材质是按"还没有折射内容"套的
             // （近似路径：tint + 描边环 + sheen，看起来不是满血液态玻璃），只有重建后
             // backdropIsRefracted 才会变 true。以前要等用户拖动触发一次重建才"加载满血"。
@@ -5959,6 +5972,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 return;
             }
             // 【原生系统材质背板】必须拿到真实 HWND（窗口 Show 之后才有效）。
+            // 非云母/亚克力（半透明 / 液态玻璃 / 古卷 / 图片 / 视频）→ 先卸载可能残留的合成材质视觉，
+            //   否则从云母/亚克力切到视频后，旧模糊背板仍留在交换链下方（视频半透明时会透出这层模糊）。
+            if (!sysBackdrop)
+            {
+                try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
+                FloatScheduleMaterialApplier.ResetMaterialAttached();
+            }
             int native = FloatScheduleNativeBackdrop.Apply(
                 hwnd, mode, dark, ResolveMaterialTintArgbAv(),
                 _settings.FloatingScheduleMaterialIntensity,

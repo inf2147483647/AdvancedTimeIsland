@@ -117,7 +117,7 @@ public enum FloatingScheduleMaterialType
     AncientScroll = 4,
     /// <summary>5 - 自定义图片（实验性）。</summary>
     CustomImage = 5,
-    /// <summary>6 - 视频（WIP）：预留的视频背景材质，尚未实现，当前按半透明呈现。</summary>
+    /// <summary>6 - 视频：本地视频循环静音播放（Windows Media Foundation 解码，仅 Windows）。</summary>
     Video = 6
 }
 

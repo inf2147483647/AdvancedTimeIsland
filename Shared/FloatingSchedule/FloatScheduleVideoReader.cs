@@ -69,9 +69,18 @@ public sealed class FloatScheduleVideoReader : IDisposable
         if (!EnsureMfStarted(out var mfError)) { error = mfError; return null; }
 
         Mf.IMFSourceReader? reader = null;
+        Mf.IMFAttributes? attrs = null;
         try
         {
-            int hr = Mf.MFCreateSourceReaderFromURL(full, null, out reader);
+            // 【必须】打开"视频处理"：解码器通常只输出 NV12，靠 Source Reader 插入的视频处理器 MFT 转 RGB32。
+            // 不开这个属性时，普通 H.264 MP4 的 RGB32 协商会直接失败（0xC00D36B4），视频材质一直空白。
+            int hr = Mf.MFCreateAttributes(out attrs, 2);
+            if (hr >= 0 && attrs != null)
+            {
+                attrs.SetUINT32(Mf.MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                attrs.SetUINT32(Mf.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
+            hr = Mf.MFCreateSourceReaderFromURL(full, attrs, out reader);
             if (hr < 0 || reader == null)
             {
                 error = DescribeCreateFailure(hr, full);
@@ -108,6 +117,11 @@ public sealed class FloatScheduleVideoReader : IDisposable
             error = "打开视频失败：" + ex.Message;
             Release(ref reader);
             return null;
+        }
+        finally
+        {
+            // Source Reader 已持有自己的引用，属性对象可以立刻释放。
+            Release(ref attrs);
         }
     }
 
@@ -305,24 +319,6 @@ public sealed class FloatScheduleVideoReader : IDisposable
         }
         catch { return null; }
         finally { Release(ref buffer); }
-    }
-
-    /// <summary>回到文件开头（循环播放）。不支持的源返回 false。</summary>
-    public bool SeekToStart()
-    {
-        if (_disposed || _reader == null) return false;
-        IntPtr var = Marshal.AllocCoTaskMem(Mf.PropVariantSize);
-        try
-        {
-            // PROPVARIANT 全零 + vt=VT_EMPTY（1）→ Source Reader 约定为"回到流开始"。
-            for (int i = 0; i < Mf.PropVariantSize; i++) Marshal.WriteByte(var, i, 0);
-            Marshal.WriteInt16(var, 1);
-            int hr = _reader.SetCurrentPosition(Guid.Empty, var);
-            _emptyReads = 0;
-            return hr >= 0;
-        }
-        catch { return false; }
-        finally { Marshal.FreeCoTaskMem(var); }
     }
 
     public void Dispose()

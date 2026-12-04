@@ -6,7 +6,16 @@
 // 正确形态：**采样只换背景，绝不碰内容树**——位图与缓冲按尺寸缓存复用，刷新只做
 //   "抓帧 → 折射 → 原位写回同一张 WriteableBitmap → 就地换该 Border 的 Background"，
 //   文字/进度条/分隔线等全部保持全帧率渲染。
-// 注意：采样式折射的固有属性是"玻璃里的桌面画面按采样率步进"，这部分无法做到 60fps。
+//
+// 【延迟目标：1 帧】理论下界是"桌面在第 N 次合成时的内容，在第 N+1 次合成时出现在玻璃里"。
+//   实测（Tools/GlassVerify）：单次 BitBlt 恒为 ≈16.7ms，且与抓取区域大小无关 —— **GDI 抓屏自身
+//   就与 DWM 合成同步**，返回的永远是"刚合成完"的那一帧。因此采样链路不需要、也不应再前置
+//   DwmFlush（实测叠加后会多等整整一帧）。真正能省掉的是下面两处额外帧：
+//   ① 丢帧：以前抓帧/折射全程持锁，UI 的 Commit 抢不到锁就丢掉这一帧 → 白等一个采样周期。
+//      → 现在折射缓冲走三重槽位，UI 只做一次指针交换（微秒级），永不丢帧。
+//   ② 提交时机：以前由采样线程 Post(Commit, Render) 抢调度，队列顺序不保证落在本帧渲染之前，
+//      晚到几毫秒就要多等一整帧。→ 现在拖动期间只置"待换图"标记，由渲染帧钩子
+//      （FloatScheduleRenderFrameSync，渲染之前同步回调）在当前渲染帧里拉取最新一帧，与窗口位置同帧上屏。
 //
 // 【采样来源】只有一种：GDI BitBlt 抓**整屏**（所有下方窗口 + 壁纸）。采样期间持续把悬浮窗
 //   排除出捕获（WDA_EXCLUDEFROMCAPTURE），因此抓到的就是自己正下方的合成画面，不会拍到自己。
@@ -30,9 +39,8 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 
 public sealed class FloatScheduleGlassBackdrop
 {
-    readonly object _lock = new();
-    /// <summary>抓帧串行化锁：同一时刻只允许一个抓帧进入 GDI。</summary>
-    readonly object _captureLock = new();
+    /// <summary>帧槽锁：**只保护指针交换**（几纳秒），绝不在锁内做抓帧 / 折射 / 位图上传。</summary>
+    readonly object _frameLock = new();
 
     // ===== 采样期间的"持续排除自身"状态 =====
     // 逐帧"排除→抓→恢复"会让 DWM 来不及合成，必须每帧 DwmFlush（16~60ms），这是延迟主因。
@@ -43,33 +51,27 @@ public sealed class FloatScheduleGlassBackdrop
     long _blackRecoveryTick;   // 上次因"抓到纯黑"而归还捕获排除的节拍（限频用）
     int _blackStreak;          // 连续黑帧计数（用于判断捕获排除是否卡死）
 
-    // ===== 抓帧 / 折射缓冲 =====
-    byte[]? _src;                    // 采样抓帧缓冲（尺寸 = 卡片）
-    int _srcW, _srcH;                // _src 的尺寸
-    byte[]? _dst;                    // 前台折射结果（尺寸 = 卡片）—— 供 Commit 上传位图
-    int _dstW, _dstH;
+    // ===== 帧槽（三重缓冲）=====
+    // _ready  ：刚折射完、等待 UI 线程取走的帧（唯一跨线程共享的槽位）
+    // _spare  ：UI 线程用完归还的缓冲，供采样线程复用（避免每帧 new 一个 w*h*4）
+    // _capBuf ：采样线程独占的抓帧缓冲
+    // _workBuf：采样线程独占的折射输出缓冲（折射完就交给 _ready）
+    byte[]? _ready;
+    int _readyW, _readyH;
+    byte[]? _spare;
+    int _spareW, _spareH;
+    byte[]? _capBuf;
+    int _capW, _capH;
+    byte[]? _workBuf;
+    int _workW, _workH;
+    readonly FloatScheduleScreenCapture.CaptureSession _session = new();
+
     WriteableBitmap? _bmp;           // 卡片背景位图（按尺寸缓存复用，不逐帧新建）
     ImageBrush? _brush;              // 背景画笔（整幅位图直接铺满卡片）
     Border? _layer;                  // 最近一次 Apply 挂进可视树的那个 Border（刷新时就地换 Background）
-    int _w = -1, _h = -1;            // 卡片物理像素尺寸
-    bool _dirty;
 
-    // ===== 采集方式：已归中为唯一的 GDI BitBlt 整屏采集 =====
-    bool _preventCapture;
-
-    /// <summary>用户"阻止截图"是否开启（由宿主 / 子进程在每次采样前同步）。
-    /// GDI 抓屏只保留该状态供宿主查询；采样本身不再因此切换采集方式（GDI 抓到的一直是自己背后的画面）。</summary>
-    public bool PreventCapture
-    {
-        get { lock (_lock) return _preventCapture; }
-        set
-        {
-            // UI 线程写入；采样线程可能正持有 _lock 抓帧 → 拿不到就跳过，宿主下一 tick 会重试。
-            if (!Monitor.TryEnter(_lock)) return;
-            try { _preventCapture = value; }
-            finally { Monitor.Exit(_lock); }
-        }
-    }
+    /// <summary>用户"阻止截图"是否开启（由宿主 / 子进程在每次采样前同步）。</summary>
+    public bool PreventCapture { get; set; }
 
     /// <summary>已有可用折射内容。【UI 线程读取，无锁】：_brush 只由 UI 线程的 Commit 写入。</summary>
     public bool HasContent => _brush != null;
@@ -88,11 +90,11 @@ public sealed class FloatScheduleGlassBackdrop
     {
         _brush = null;
         _layer = null;
-        // 采样线程可能正持有 _lock 抓帧 → 拿不到就跳过（不清 _dirty 只影响一帧，提交后即被新帧覆盖），绝不阻塞 UI。
-        if (Monitor.TryEnter(_lock))
+        lock (_frameLock)
         {
-            try { _dirty = false; }
-            finally { Monitor.Exit(_lock); }
+            // 未提交的帧直接回收给采样线程复用（尺寸不符时 EnsureBuffers 会自行丢弃）
+            if (_ready != null && _spare == null) { _spare = _ready; _spareW = _readyW; _spareH = _readyH; }
+            _ready = null;
         }
     }
 
@@ -103,8 +105,7 @@ public sealed class FloatScheduleGlassBackdrop
     /// </summary>
     public Border? TakeLayer(double cornerRadius)
     {
-        // 【UI 线程调用，无锁】_brush 只由 UI 线程的 Commit 写入；这里绝不等待采样线程的 _lock，
-        // 否则抓帧卡住时会把 UI 线程一起拖死（表现为程序无响应）。
+        // 【UI 线程调用，无锁】_brush 只由 UI 线程的 Commit 写入
         var brush = _brush;
         if (brush == null) return null;
         _layer = new Border
@@ -159,7 +160,7 @@ public sealed class FloatScheduleGlassBackdrop
     public string? LastRejectReason { get; private set; }
 
     /// <summary>
-    /// 【后台线程】用 GDI BitBlt 抓卡片背后的整屏画面 → 折射，结果留在内部缓冲。
+    /// 【后台线程】用 GDI BitBlt 抓卡片背后的整屏画面 → 折射，结果留在 _ready 槽位等 UI 线程取走。
     /// 采样期间持续把悬浮窗排除出捕获，停止采样 400ms 后自动恢复。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
@@ -188,59 +189,82 @@ public sealed class FloatScheduleGlassBackdrop
         }
 
         // GDI 抓屏前确保自身已排除出捕获：BitBlt 抓到的就是"自己正下方的合成画面"。
-        // 【必须在 _lock 之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
+        // 【必须在耗时的抓帧之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
         // 远程会话同样排除：不排除会把自己（含上一帧玻璃内容）一起抓进来，形成自我递归。
         EnsureCaptureExclusion(hwnd);
 
-        lock (_lock)
+        // 【不要在这里加 DwmFlush】GDI 抓屏（GetDC(0) + BitBlt）本身就会阻塞到下一次 DWM 合成，
+        //   返回的是刚合成完的那一帧（实测单帧恒为 ≈16.7ms，与区域大小无关）。
+        //   再前置一次 DwmFlush 会叠加成两帧等待（实测 ≈33ms），反而把延迟翻倍。
+
+        EnsureBuffers(w, h);
+
+        if (!FloatScheduleScreenCapture.TryCaptureScreenRegion(_session, ox, oy, w, h, _capBuf!))
         {
-                _w = w; _h = h;
-                if (_src == null || _srcW != w || _srcH != h)
-                {
-                    _src = new byte[w * h * 4];
-                    _srcW = w; _srcH = h;
-                }
-                if (_dst == null || _dstW != w || _dstH != h)
-                {
-                    _dst = new byte[w * h * 4];
-                    _dstW = w; _dstH = h;
-                }
-
-                bool capOk;
-                lock (_captureLock)
-                    capOk = FloatScheduleScreenCapture.TryCaptureScreenRegion(ox, oy, w, h, _src!);
-                if (!capOk) { LastRejectReason = "BitBlt / GetDIBits 抓帧失败"; return false; }
-
-                // 【纯黑防御 + 排除失效自愈】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑：
-                //   窗口隐藏-显示后、或截图工具重配捕获会话后，此前设置的捕获亲和性在 DWM 侧会失效/错配，
-                //   于是一路抓到纯黑 → 每帧都被丢弃 → 玻璃整块丢折射且永不恢复。
-                //   这里主动归还一次排除，下一帧的 EnsureCaptureExclusion 会重新设置，绝大多数情况下即可恢复抓帧。
-                if (IsNearlyAllBlack(_src!, w, h))
-                {
-                    LastRejectReason = "抓到纯黑帧（捕获排除可能失效）";
-                    // 连续黑帧达到阈值才归还捕获排除（重新设置排除后的头一两帧本来就可能是黑的，
-                    // 若每帧都归还就会变成"设置了排除→黑→归还→再设置→黑"的死循环）。
-                    if (++_blackStreak >= 8)
-                    {
-                        long nowTick = Environment.TickCount64;
-                        if (nowTick - _blackRecoveryTick > 500)
-                        {
-                            _blackRecoveryTick = nowTick;
-                            _blackStreak = 0;
-                            ReleaseCaptureExclusion();
-                        }
-                    }
-                    return false;
-                }
-                _blackStreak = 0;
-
-                // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
-                // （圆角裁剪由承载 Border 的 CornerRadius 负责）。
-                // transparentCenter=true：鸿蒙风格 —— 只有贴边一带折射，中部全透明，直接露出真实桌面。
-                FloatScheduleScreenCapture.RefractForCard(_src!, _dst!, w, h, cornerPx, 0, 0, w, h, true, transparentCenter: true);
-                _dirty = true;
-                return true;
+            LastRejectReason = "BitBlt / GetDIBits 抓帧失败";
+            return false;
         }
+
+        // 【纯黑防御 + 排除失效自愈】自身被排除出捕获时，DWM 有时会把窗口区域返回为纯黑：
+        //   窗口隐藏-显示后、或截图工具重配捕获会话后，此前设置的捕获亲和性在 DWM 侧会失效/错配，
+        //   于是一路抓到纯黑 → 每帧都被丢弃 → 玻璃整块丢折射且永不恢复。
+        //   这里主动归还一次排除，下一帧的 EnsureCaptureExclusion 会重新设置，绝大多数情况下即可恢复抓帧。
+        if (IsNearlyAllBlack(_capBuf!, w, h))
+        {
+            LastRejectReason = "抓到纯黑帧（捕获排除可能失效）";
+            // 连续黑帧达到阈值才归还捕获排除（重新设置排除后的头一两帧本来就可能是黑的，
+            // 若每帧都归还就会变成"设置了排除→黑→归还→再设置→黑"的死循环）。
+            if (++_blackStreak >= 8)
+            {
+                long nowTick = Environment.TickCount64;
+                if (nowTick - _blackRecoveryTick > 500)
+                {
+                    _blackRecoveryTick = nowTick;
+                    _blackStreak = 0;
+                    ReleaseCaptureExclusion();
+                }
+            }
+            return false;
+        }
+        _blackStreak = 0;
+
+        // cf78b44：pad=0、卡片铺满整幅；keepOutsidePixels=true 让圆角外的像素保持抓到的桌面
+        // （圆角裁剪由承载 Border 的 CornerRadius 负责）。
+        // transparentCenter=true：鸿蒙风格 —— 只有贴边一带折射，中部全透明，直接露出真实桌面。
+        FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, w, h, cornerPx, 0, 0, w, h, true, transparentCenter: true);
+        PublishFrame(w, h);
+        return true;
+    }
+
+    // 采样线程独占的缓冲：按尺寸缓存复用；折射输出优先从 UI 归还的 _spare 取，避免每帧 new。
+    void EnsureBuffers(int w, int h)
+    {
+        if (_capBuf == null || _capW != w || _capH != h)
+        {
+            _capBuf = new byte[w * h * 4];
+            _capW = w; _capH = h;
+        }
+        if (_workBuf != null && _workW == w && _workH == h) return;
+        byte[]? recycled = null;
+        lock (_frameLock)
+        {
+            if (_spare != null && _spareW == w && _spareH == h) { recycled = _spare; _spare = null; }
+        }
+        _workBuf = recycled ?? new byte[w * h * 4];
+        _workW = w; _workH = h;
+    }
+
+    // 把折射结果放进 _ready 槽位（锁内只做指针交换）。旧 ready 若还没被取走就回收——只展示最新一帧。
+    void PublishFrame(int w, int h)
+    {
+        lock (_frameLock)
+        {
+            if (_ready != null) { _spare = _ready; _spareW = _readyW; _spareH = _readyH; }
+            _ready = _workBuf;
+            _readyW = w;
+            _readyH = h;
+        }
+        _workBuf = null;   // 已交出，下一帧从 _spare 取或新分配
     }
 
     // 判断抓到的帧是否几乎全黑（自身被排除出捕获时，屏幕采集会把窗口区域返回为纯黑）。
@@ -259,33 +283,35 @@ public sealed class FloatScheduleGlassBackdrop
         return total > 0 && black >= total * 0.9;
     }
 
-    /// <summary>【UI 线程】把结果原位写回位图并就地刷新背景（不触碰内容树）。第一次就绪时置 NeedsApply。</summary>
-    public void Commit()
+    /// <summary>
+    /// 【UI 线程】把 _ready 里的最新一帧写回位图并就地刷新背景（不触碰内容树）。
+    /// 返回 true 表示本次确实换了一帧；没有新帧时立即返回（可直接挂在渲染帧钩子里每帧调用）。
+    /// 第一次就绪时置 NeedsApply。
+    /// </summary>
+    public bool Commit()
     {
-        // 【绝不阻塞 UI】采样线程可能正持有 _lock 做抓帧/折射（PrintWindow 等系统调用甚至可能卡住）。
-        // 拿不到锁就跳过这一帧：下一帧再提交，绝不让 UI 线程等待。
-        if (!Monitor.TryEnter(_lock)) return;
-        try { CommitLocked(); }
-        finally { Monitor.Exit(_lock); }
-    }
+        byte[]? buf;
+        int bw, bh;
+        // 只交换指针：采样线程此刻可能正在 BitBlt/折射（不持此锁），绝不会把 UI 卡住。
+        lock (_frameLock)
+        {
+            buf = _ready;
+            bw = _readyW; bh = _readyH;
+            _ready = null;
+        }
+        if (buf == null || bw < 4 || bh < 4) return false;
 
-    // 【须持有 _lock】实际提交：把前台缓冲 _dst 拷进位图、就地换 Background。
-    void CommitLocked()
-    {
-        if (!_dirty || _dst == null || _dstW < 4 || _dstH < 4 || _w < 4 || _h < 4) return;
-        _dirty = false;
-        int dw = _dstW, dh = _dstH;
-        if (_bmp == null || _bmp.PixelSize.Width != dw || _bmp.PixelSize.Height != dh)
-            _bmp = new WriteableBitmap(new PixelSize(dw, dh), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        if (_bmp == null || _bmp.PixelSize.Width != bw || _bmp.PixelSize.Height != bh)
+            _bmp = new WriteableBitmap(new PixelSize(bw, bh), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
         using (var fb = _bmp.Lock())
         {
-            if (fb.RowBytes == dw * 4)
+            if (fb.RowBytes == bw * 4)
             {
-                Marshal.Copy(_dst, 0, fb.Address, dw * dh * 4);
+                Marshal.Copy(buf, 0, fb.Address, bw * bh * 4);
             }
             else
             {
-                for (int y = 0; y < dh; y++) Marshal.Copy(_dst, y * dw * 4, fb.Address + y * fb.RowBytes, dw * 4);
+                for (int y = 0; y < bh; y++) Marshal.Copy(buf, y * bw * 4, fb.Address + y * fb.RowBytes, bw * 4);
             }
         }
         // 重建画笔（同一张位图）→ 保证 Background 变更触发重绘，且不需要任何内容树重建。
@@ -293,5 +319,9 @@ public sealed class FloatScheduleGlassBackdrop
         _brush = new ImageBrush(_bmp) { Stretch = Stretch.Fill };
         if (_layer != null) _layer.Background = _brush;   // 就地换背景
         else NeedsApply = true;                            // 还没有挂载的层 → 让宿主重套一次材质
+
+        // 缓冲归还采样线程复用（此时上传已完成，双方不再同时触碰这块内存）
+        lock (_frameLock) { _spare = buf; _spareW = bw; _spareH = bh; }
+        return true;
     }
 }

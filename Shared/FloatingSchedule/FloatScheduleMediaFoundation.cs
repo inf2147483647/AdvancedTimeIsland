@@ -28,11 +28,25 @@ internal static class Mf
     public static readonly Guid MF_MT_FRAME_SIZE = new("1652c33d-d6b2-4012-b834-72030849a37d");
     public static readonly Guid MF_MT_DEFAULT_STRIDE = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
 
-    /// <summary>PROPVARIANT 在 x64 上为 16 字节（vt 2 + 保留 6 + 联合 8）。</summary>
-    public const int PropVariantSize = 16;
+    // Source Reader 属性（mfreadwrite.h）：
+    //   MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING —— 允许 Source Reader 插入视频处理器 MFT 把解码器输出
+    //   （典型 H.264 解码器只输出 NV12）转换成 RGB32。**不打开它时，绝大多数 MP4 的 RGB32 协商都会失败**
+    //   （SetCurrentMediaType 返回 0xC00D36B4），这是"视频材质打开后一直半透明"的根因。
+    //   MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS —— 优先用硬件解码器（更省 CPU；硬件不可用时自动回落软解）。
+    public static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
+    public static readonly Guid MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = new("a634a91c-822b-41b9-a494-4de4643612b0");
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     public static extern int MFStartup(int version, int dwFlags);
+
+    // 解码线程自行初始化 COM（MTA）：Source Reader 在 MTA 线程上创建与使用最稳（避免 STA→MTA 编组阻塞）。
+    public const int COINIT_MULTITHREADED = 0x0;
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    public static extern int CoInitializeEx(IntPtr pvReserved, int dwCoInit);
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    public static extern void CoUninitialize();
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     public static extern int MFCreateAttributes(out IMFAttributes? ppMFAttributes, int cInitialSize);
@@ -125,7 +139,10 @@ internal static class Mf
         [PreserveSig] int FreeRepresentation([In] ref Guid guidRepresentation, IntPtr pvRepresentation);
     }
 
-    [ComImport, Guid("C40A00F2-B93A-4D80-AE8C-5AE634DFB8DA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    // 注意：IMFSample 的 IID 是 C40A00F2-B93A-4D80-AE8C-5A1C634F58E4
+    //   （不是网上常见的 …-5AE634DFB8DA，那个是错的；写错时 ReadSample 出来的对象 QI 会拿不到 IMFSample，
+    //    表现为每帧都抛 InvalidCastException，视频永远停在第一帧之前的空白）。
+    [ComImport, Guid("C40A00F2-B93A-4D80-AE8C-5A1C634F58E4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IMFSample
     {
         // ---- IMFAttributes ----

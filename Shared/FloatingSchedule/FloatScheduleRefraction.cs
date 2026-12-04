@@ -129,8 +129,13 @@ public static class FloatScheduleRefraction
 
                 if (highlightStrength > 0)
                 {
-                    double dot = gx * cA + gy * sA;
-                    double hi = Math.Pow(Math.Abs(dot), Math.Max(1e-3, highlightFalloff)) * highlightStrength;
+                    // 【性能】Math.Pow 单次约几十纳秒，而这条路径在折射带里逐像素都要算一次，
+                    //   120Hz 采样下是可见开销；预计使用到的指数（4 / 2）改走乘法，其余才回落 Pow。
+                    double ad = Math.Abs(gx * cA + gy * sA);
+                    double pw = highlightFalloff == 4.0 ? ad * ad * ad * ad
+                              : highlightFalloff == 2.0 ? ad * ad
+                              : Math.Pow(ad, Math.Max(1e-3, highlightFalloff));
+                    double hi = pw * highlightStrength;
                     rr += hi; gg += hi; bb += hi;
                 }
 
