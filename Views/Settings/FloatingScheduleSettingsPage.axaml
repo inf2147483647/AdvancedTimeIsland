@@ -291,6 +291,25 @@
                                       IsCheckedChanged="IgnoreExternalCloseToggle_Changed" />
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
+                <compat:CompatSettingsExpanderItem Content="防隐藏窗口"
+                                                   Description="每 50 毫秒检查一次悬浮窗：被外部隐藏、最小化、DWM 遮蔽或移出屏幕时自动恢复（不抢焦点）。内置抗频闪保护——2 秒内被拦截超过 2 次即暂停恢复并逐步加长冷却（10 秒起，最长 60 秒），宁可暂时不显示，也不产生高频亮/灭闪烁。进程挂起与强制终止无法防御。">
+                    <compat:CompatSettingsExpanderItem.Footer>
+                        <ToggleSwitch x:Name="AntiHideToggle"
+                                      IsCheckedChanged="AntiHideToggle_Changed" />
+                    </compat:CompatSettingsExpanderItem.Footer>
+                </compat:CompatSettingsExpanderItem>
+            </compat:CompatSettingsExpander>
+
+            <!-- 4.1 宿主保护：独立开关，与悬浮窗的「规避拦截」互不影响 -->
+            <compat:CompatSettingsExpander Header="宿主保护（AdvancedTimeIslandHostGuard）"
+                                           Description="独立于悬浮窗的规避设置，单独控制 ClassIsland 主窗口的防隐藏保护">
+                <compat:CompatSettingsExpanderItem Content="保护宿主窗口（防隐藏）"
+                                                   Description="独立开关：被外部程序隐藏（ShowWindow/SW_HIDE）、DWM 遮蔽或移出屏幕时，50ms 内恢复宿主主窗口。不恢复用户主动最小化，也不拦截关闭。与悬浮窗的「防隐藏窗口」互不影响。">
+                    <compat:CompatSettingsExpanderItem.Footer>
+                        <ToggleSwitch x:Name="ProtectHostWindowToggle"
+                                      IsCheckedChanged="ProtectHostWindowToggle_Changed" />
+                    </compat:CompatSettingsExpanderItem.Footer>
+                </compat:CompatSettingsExpanderItem>
             </compat:CompatSettingsExpander>
 
             <!-- 5. 独立进程模式（非 Windows 平台整组禁用） -->

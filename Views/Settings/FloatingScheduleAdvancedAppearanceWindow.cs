@@ -34,6 +34,8 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     readonly Canvas _previewCanvas = new();
     // 背景透卡（预览专用）：透出"卡片正下方"那块示例背景并按材质施加不同模糊（云母/亚克力/液态玻璃差异的核心）。
     Border? _previewBackdropLayer;
+    // 视频材质状态提示（未选择文件 / 格式不支持 / 文件损坏等）
+    TextBlock? _videoStatusText;
     int _previewBackdropMaterial;   // 3=液态玻璃 → 背景层走"真实 SDF 折射"，其余走模糊
     double _bdLeft = double.NaN, _bdTop = double.NaN, _bdW = double.NaN, _bdH = double.NaN, _bdZoom = double.NaN;
     double _zoom = 1.0;
@@ -200,6 +202,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         }
 
         if (_settings != null) _settings.PropertyChanged += (_, _) => Dispatcher.UIThread.Post(RebuildPreview);
+        Closed += (_, _) => FloatScheduleVideoMaterial.Detach(_previewCard);   // 关闭窗口：停止预览卡片的视频解码
         SwitchPanel(0);
         RebuildPreview();
     }
@@ -414,7 +417,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         // 材质全平台可选：亚克力已改为跨平台实现（Avalonia 画刷 + 窗口 AcrylicBlur）；
         // macOS 26+ 的液态玻璃由 Apple 官方 Liquid Glass（NSGlassEffectView）绘制。
         bool macGlass = FloatScheduleMacGlassHost.IsSupported;
-        p.Items.Add(RowCombo("窗口材质", new[] { "半透明", "云母", "亚克力", "液态玻璃", "古卷（实验性）", "自定义图片" },
+        p.Items.Add(RowCombo("窗口材质", new[] { "半透明", "云母", "亚克力", "液态玻璃", "古卷（实验性）", "自定义图片", "视频" },
             (int)_s.FloatingScheduleMaterial, i =>
             {
                 _s.FloatingScheduleMaterial = (FloatingScheduleMaterialType)i;
@@ -460,6 +463,40 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             catch { }
         }));
         p.Items.Add(new TextBlock { Text = $"当前图片：{(string.IsNullOrWhiteSpace(_s.FloatingScheduleCustomBackgroundPath) ? "（未选择）" : _s.FloatingScheduleCustomBackgroundPath)}", FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap });
+        p.Items.Add(RowButton("选择视频文件…", async (_, _) =>
+        {
+            try
+            {
+                var sp = StorageProvider;
+                if (sp == null) return;
+                var options = new FilePickerOpenOptions
+                {
+                    Title = "选择视频文件",
+                    AllowMultiple = false,
+                    FileTypeFilter = new[] { new FilePickerFileType("视频") { Patterns = new[] { "*.mp4", "*.m4v", "*.wmv", "*.avi", "*.mkv", "*.mov", "*.webm", "*.mpg", "*.mpeg", "*.ts" } } }
+                };
+                var files = await sp.OpenFilePickerAsync(options);
+                if (files is { Count: > 0 })
+                {
+                    var path = files[0].TryGetLocalPath();
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        FloatScheduleVideoMaterial.ClearError();
+                        _s.FloatingScheduleCustomVideoPath = path;
+                        PersistNow();
+                    }
+                }
+            }
+            catch { }
+        }));
+        p.Items.Add(new TextBlock { Text = $"当前视频：{(string.IsNullOrWhiteSpace(_s.FloatingScheduleCustomVideoPath) ? "（未选择）" : _s.FloatingScheduleCustomVideoPath)}", FontSize = 12, Margin = new Thickness(0, 0, 0, 4), TextWrapping = TextWrapping.Wrap });
+        p.Items.Add(new TextBlock
+        {
+            Text = "「视频」材质始终静音播放并自动循环；格式不受支持或文件损坏时自动回退半透明（具体原因见下方状态）。",
+            FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+        });
+        _videoStatusText = new TextBlock { FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, IsVisible = false };
+        p.Items.Add(_videoStatusText);
         p.Items.Add(RowToggle("窗口边框", _s.FloatingScheduleBorderEnabled, v => _s.FloatingScheduleBorderEnabled = v));
         p.Items.Add(RowCombo("边框样式", new[] { "画框", "黑板", "Windows 7", "Windows XP", "Windows 10", "Windows 11", "HarmonyOS" },
             (int)_s.FloatingScheduleBorderPreset, i => _s.FloatingScheduleBorderPreset = (FloatingScheduleBorderPreset)i, out _));
@@ -678,7 +715,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         if (!OperatingSystem.IsWindows())
         {
             if (mat == 1) mat = 2;
-            if (mat == 4 || mat == 5) mat = 0;
+            if (mat == 4 || mat == 5 || mat == 6) mat = 0;
             if (mat == 3 && !FloatScheduleMacGlassHost.IsSupported) mat = 0;
         }
         else if (!_s.EnableExperimentalFeatures && (mat == 4 || mat == 5)) mat = 0;   // 液态玻璃(3) 已转正
@@ -689,7 +726,8 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         // 内容内边距内移（材质层铺满整卡，避免非半透明材质出现空心边框）
         FloatScheduleMaterialApplier.Apply(_previewCard, mat, _s.FloatingScheduleMaterialIntensity, _s.FloatingScheduleCornerRadius, model.CardBackgroundArgb, _s.FloatingScheduleCustomBackgroundPath, root, osBackdrop: false,
             contentPadding: new Thickness(_s.FloatingScheduleMarginLeft, _s.FloatingScheduleMarginTop, _s.FloatingScheduleMarginRight, _s.FloatingScheduleMarginBottom),
-            backdropLayer: _previewBackdropLayer, backdropIsRefracted: mat == 3);
+            backdropLayer: _previewBackdropLayer, backdropIsRefracted: mat == 3,
+            videoPath: _s.FloatingScheduleCustomVideoPath);
         FloatScheduleMaterialApplier.ApplyBorder(_previewCard, _s.FloatingScheduleBorderEnabled && mat != 3 && mat != 4, (int)_s.FloatingScheduleBorderPreset, _s.FloatingScheduleBorderColorEnabled, _s.FloatingScheduleBorderColor);
         _previewCard.MaxWidth = 360;
         _previewCard.HorizontalAlignment = HorizontalAlignment.Left;
@@ -699,6 +737,32 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         Canvas.SetLeft(_previewCard, 12); Canvas.SetTop(_previewCard, 12);
         _bdLeft = _bdTop = _bdW = _bdH = _bdZoom = double.NaN;   // 强制下一次重算透卡几何
         UpdatePreviewBackdrop();
+        UpdateVideoStatus(mat);
+    }
+
+    // 视频材质状态行：未选择文件 / 加载失败（格式不支持、文件损坏）/ 正常播放
+    void UpdateVideoStatus(int mat)
+    {
+        if (_videoStatusText == null) return;
+        if (mat != 6)
+        {
+            _videoStatusText.IsVisible = false;
+            return;
+        }
+        var err = FloatScheduleVideoMaterial.LastError;
+        if (err != null)
+        {
+            _videoStatusText.Text = "⚠ " + err;
+        }
+        else if (string.IsNullOrWhiteSpace(_s.FloatingScheduleCustomVideoPath))
+        {
+            _videoStatusText.Text = "⚠ 未选择视频文件";
+        }
+        else
+        {
+            _videoStatusText.Text = "视频材质已启用（静音、循环播放）";
+        }
+        _videoStatusText.IsVisible = true;
     }
 
     FloatScheduleRenderModel BuildPreviewModel()

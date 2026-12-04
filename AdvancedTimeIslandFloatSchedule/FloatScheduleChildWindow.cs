@@ -40,6 +40,8 @@ internal sealed class FloatScheduleChildWindow : Window
     bool _firstDataReceived;
     int _exitRequested;                // 托盘"退出"幂等标记（Command 与 Click 双挂，防止重复处理）
     bool _allowClose;                  // 内部关闭流程放行标记（不响应外部关闭时仅内部退出可关窗）
+    FloatScheduleHideGuard? _antiHideGuard;   // 防隐藏窗口守卫（每个 HWND 一个实例）
+    DispatcherTimer? _antiHideTimer;          // 500ms 自检节拍
 
     // 液态玻璃真折射（路线 B）：抓窗口背后的桌面像素 → 共享折射核心 → 作卡片背景。
     // 刷新只做"换背景"，绝不重建内容树（重建是此前把整表压到 2fps 的根因）。
@@ -112,6 +114,13 @@ internal sealed class FloatScheduleChildWindow : Window
             if (_allowClose) return;
             if (_snap.IgnoreExternalClose) e.Cancel = true;
         };
+
+        // 【防隐藏窗口】外部拦截器关不掉窗口时会改为"软屏蔽"：SW_HIDE / 最小化 / DWM cloak / 移出屏幕。
+        //  这些都不经过 Closing，只能自检真实 HWND 后主动恢复（恢复用 SW_SHOWNOACTIVATE 不抢焦点）。
+        //  50ms 节拍把单次拦截的不可见时间压到 ≤3 个渲染帧；守卫内部还有抗频闪冷却，避免高频亮/灭循环。
+        _antiHideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _antiHideTimer.Tick += (_, _) => EnforceAntiHide();
+        _antiHideTimer.Start();
 
         _pipe.MessageReceived += OnPipeMessage;
         _pipe.ConnectedChanged += OnPipeConnectedChanged;
@@ -801,8 +810,50 @@ internal sealed class FloatScheduleChildWindow : Window
     /// <summary>内部退出流程放行关闭（宿主退出经桌面生命周期 Shutdown 关窗时，避免被"不响应外部关闭"拦下）。</summary>
     public void AllowCloseForExit() => _allowClose = true;
 
+    /// <summary>防隐藏窗口：检查真实 HWND，被隐藏/最小化/遮蔽/移出屏幕时恢复。健康时零副作用。</summary>
+    void EnforceAntiHide()
+    {
+        try
+        {
+            if (!_snap.AntiHide || !IsVisible) return;
+            var hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (hwnd == IntPtr.Zero) return;
+            if (_antiHideGuard == null || _antiHideGuard.Handle != hwnd)
+                _antiHideGuard = new FloatScheduleHideGuard(hwnd);
+            bool restored = _antiHideGuard.CheckAndRestore(out var method, out var action);
+            if (method.Length == 0) return;
+            string message;
+            string level;
+            if (restored && action.IndexOf("antistrobe-cooldown", StringComparison.Ordinal) >= 0)
+            {
+                message = $"防隐藏窗口：检测到悬浮窗{method}，已恢复并进入抗频闪冷却（{action}）";
+                level = "warn";
+            }
+            else if (restored)
+            {
+                message = $"防隐藏窗口：检测到悬浮窗{method}，已恢复（{action}）";
+                level = "info";
+            }
+            else if (_antiHideGuard.IsCoolingDown)
+            {
+                message = $"防隐藏窗口：检测到悬浮窗{method}；高频拦截触发抗频闪冷却（剩余 {_antiHideGuard.CooldownRemainingMs / 1000.0:F0}s），暂不恢复";
+                level = "warn";
+            }
+            else
+            {
+                message = $"防隐藏窗口：检测到悬浮窗{method}，但恢复失败（{action}）";
+                level = "warn";
+            }
+            // 子进程 stderr 在宿主侧只缓存、不实时落盘，因此走管道 Log 消息交给插件写宿主日志。
+            try { _pipe.Send(FloatScheduleIpcMsgType.Log, new FloatScheduleLogPayload { Level = level, Message = message }); } catch { }
+        }
+        catch { }
+    }
+
     void CloseAndExit(int exitCode = 0)
     {
+        try { _antiHideTimer?.Stop(); } catch { }
+        _antiHideTimer = null;
         // 11.3 合成材质视觉必须在窗口句柄失效前卸载（宿主会按 --corner-radius 重启本进程）
         try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
         StopRenderKeepAlive();
@@ -953,6 +1004,7 @@ internal sealed class FloatScheduleChildWindow : Window
         // 高级外观：材质/圆角/边距/强度/图片/主题变化 → 用最近模型重渲染卡片（即时生效，无需新数据）
         if (isInit || prev.Material != s.Material || prev.CornerRadius != s.CornerRadius
             || prev.MaterialIntensity != s.MaterialIntensity || prev.CustomBackgroundPath != s.CustomBackgroundPath
+            || prev.CustomVideoPath != s.CustomVideoPath
             || prev.MarginTop != s.MarginTop || prev.MarginBottom != s.MarginBottom
             || prev.MarginLeft != s.MarginLeft || prev.MarginRight != s.MarginRight
             || prev.DarkTheme != s.DarkTheme || prev.TintArgb != s.TintArgb)
@@ -2752,7 +2804,8 @@ internal sealed class FloatScheduleChildWindow : Window
             model.CardBackgroundArgb, _snap.CustomBackgroundPath, root,
             osBackdrop: FloatScheduleMaterialApplier.SupportsSystemBackdrop(_snap.Material),   // 云母/亚克力都走系统背板（Win10 云母复用系统亚克力）
             contentPadding: new Thickness(_snap.MarginLeft, _snap.MarginTop, _snap.MarginRight, _snap.MarginBottom),
-            backdropLayer: GlassBackdropLayer(), backdropIsRefracted: _glass.HasContent && _snap.Material == 3);
+            backdropLayer: GlassBackdropLayer(), backdropIsRefracted: _glass.HasContent && _snap.Material == 3,
+            videoPath: _snap.CustomVideoPath);
         FloatScheduleMaterialApplier.ApplyBorder(_card,
             _snap.BorderEnabled && _snap.Material != 3 && _snap.Material != 4,
             _snap.BorderPreset, _snap.BorderColorEnabled, _snap.BorderColor);
