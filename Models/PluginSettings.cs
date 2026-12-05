@@ -247,6 +247,7 @@ public class PluginSettings : INotifyPropertyChanged
     // 窗口
     private FloatingScheduleMaterialType _floatingScheduleMaterial = FloatingScheduleMaterialType.SemiTransparent;
     private bool _floatingScheduleJellyEnabled = false;
+    private bool _floatingScheduleGlowEnabled = true;        // 光感效果（液态玻璃的光晕 + 按住粒子）总开关
     private double _floatingScheduleCornerRadius = 8.0;      // 用户决议 Q-A：默认 8px，保持现状观感
     private double _floatingScheduleMaterialIntensity = 0.5; // 效果强度 0~1（云母着色膜浓度、亚克力模糊度、液态玻璃折射度）
     private double _floatingScheduleGlassSampleRateHz = 30.0; // 液态玻璃真折射背景的采样率（Hz，1~240）
@@ -1213,6 +1214,20 @@ public class PluginSettings : INotifyPropertyChanged
             if (_floatingScheduleJellyEnabled != value)
             {
                 _floatingScheduleJellyEnabled = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>光感效果（仅液态玻璃材质可见）：光标光晕 + 按住左键时的粒子的总开关。默认开。</summary>
+    public bool FloatingScheduleGlowEnabled
+    {
+        get => _floatingScheduleGlowEnabled;
+        set
+        {
+            if (_floatingScheduleGlowEnabled != value)
+            {
+                _floatingScheduleGlowEnabled = value;
                 OnPropertyChanged();
             }
         }

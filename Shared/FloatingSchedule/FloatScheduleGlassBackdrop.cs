@@ -27,7 +27,7 @@
 //   现已整体移除：每次采样都按**窗口当前所在区域**抓帧并整幅折射，折射边缘与窗口严格对齐；
 //   拖动期间照常按采样率抓帧，代价是背景内容有采样周期级的延迟（不再有外扩缓冲与后台重烘焙线程）。
 using System;
-using System.IO;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Avalonia;
@@ -68,22 +68,9 @@ public sealed class FloatScheduleGlassBackdrop
     int _workW, _workH;
     readonly FloatScheduleScreenCapture.CaptureSession _session = new();
 
-    // ===== 指针光晕（液态玻璃专属）=====
-    // 为什么不另加可视层：① 卡片内容树每 5s 整表重建一次，独立光晕控件要跟着重新挂载/复位；
-    //   ② 光晕是逐帧跟随的，用控件就得逐帧做布局/变换。这里的折射位图本来就在按采样率整幅重写，
-    //   把光晕直接烘焙进去等于零额外可视层、零额外动画开销。
-    // 位置取系统光标（悬浮窗可能处于点击穿透，收不到 PointerMoved/PointerEntered），已烘焙的位图
-    // 只覆盖卡片本身，所以光晕也只在光标进入卡片矩形时淡入。
-    long _glowTick;
-    double _glowLevel;        // 0~1 当前强度（淡入淡出用）
-    double _glowPress;        // 0~1 按下增益（按住缓慢增强、松开缓慢回落）
-    double _glowX, _glowY;    // 平滑后的光标位置（屏幕物理像素）
-    bool _glowTracked;        // 是否已捕捉到过光标
-
-    /// <summary>悬停时的指针光晕峰值不透明度（用户指定最高 40%）。</summary>
-    const double GlowPeakAlpha = 0.40;
-    /// <summary>按住左键时的额外增益：0.40 → 0.65（≈1.625 倍），松开后缓慢回落到悬停水平。</summary>
-    const double GlowPressGain = 0.625;
+    // 【指针光晕 / 粒子不在这里】它们与屏幕内容无关，曾烘焙进折射位图，导致窗口拖动时位置换算
+    //   落后于窗口实际位置（抓帧→折射→提交要走一到几个采样周期）而抖动。现已移到独立渲染层
+    //   <see cref="FloatSchedulePointerGlow"/>（渲染时取光标与窗口位置，0 延迟）。
     // 抓屏后端：DDA 会话（null = 当前不可用，每 2 秒重试一次）
     FloatScheduleDesktopDuplication? _dda;
     long _ddaRetryTick;
@@ -186,8 +173,9 @@ public sealed class FloatScheduleGlassBackdrop
     public string? LastRejectReason { get; private set; }
 
     /// <summary>优先 DDA、不可用时回退 GDI 的抓帧入口。返回 true 表示 _capBuf 里是可用内容。</summary>
-    bool CaptureWithPreferredBackend(int x, int y, int w, int h)
+    bool CaptureWithPreferredBackend(int x, int y, int w, int h, out bool noNewFrame)
     {
+        noNewFrame = false;
         long now = Environment.TickCount64;
         if (_dda == null && now >= _ddaRetryTick)
         {
@@ -196,9 +184,7 @@ public sealed class FloatScheduleGlassBackdrop
             if (_dda == null)
             {
                 _ddaRetryTick = now + 2000;
-                LogBackendThrottled($"桌面复制不可用，回退 GDI：{error}");
             }
-            else LogBackendOnce("桌面复制（DDA）已接管抓屏");
         }
 
         if (_dda != null)
@@ -209,6 +195,7 @@ public sealed class FloatScheduleGlassBackdrop
                 // 没有新合成帧 = 桌面这段时间没变化。此时不能回退 GDI：GDI 会白等一个合成周期，
                 // 把"1 帧"的延迟加回成 2 帧；保持上一帧内容更符合观感。
                 LastRejectReason = "桌面复制暂无新帧（桌面静止）";
+                noNewFrame = true;
                 return false;
             }
             catch (Exception ex)
@@ -224,39 +211,6 @@ public sealed class FloatScheduleGlassBackdrop
         if (FloatScheduleScreenCapture.TryCaptureScreenRegion(_session, x, y, w, h, _capBuf!)) return true;
         LastRejectReason = "BitBlt / GetDIBits 抓帧失败";
         return false;
-    }
-
-    static long _ddaLogTick;
-    static bool _ddaLoggedOnce;
-
-    // 插桩诊断日志放桌面，便于事后清理（AGENTS 约定）
-    static void LogBackendOnce(string message)
-    {
-        if (_ddaLoggedOnce) return;
-        _ddaLoggedOnce = true;
-        LogBackend(message);
-    }
-
-    static void LogBackendThrottled(string message)
-    {
-        long now = Environment.TickCount64;
-        if (now - Interlocked.Read(ref _ddaLogTick) < 30_000) return;
-        Interlocked.Exchange(ref _ddaLogTick, now);
-        LogBackend(message);
-    }
-
-    static void LogBackend(string message)
-    {
-        try
-        {
-            File.AppendAllText(Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "AdvancedTimeIsland-dda.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} {message}\r\n");
-        }
-        catch
-        {
-            // 日志写不进去不能影响抓屏
-        }
     }
 
     /// <summary>
@@ -332,7 +286,9 @@ public sealed class FloatScheduleGlassBackdrop
         // 【抓屏后端】优先 DXGI 桌面复制：它不阻塞合成周期，抓到的是"刚上屏那一帧"，
         //   240Hz 下取帧成本 1~2ms（GDI 要 4.3ms 且等于一个合成周期）。
         //   锁屏 / 会话被占用 / 远程会话时 DDA 不可用 → 自动回退 GDI，并每 2 秒重试。
-        if (!CaptureWithPreferredBackend(ox - padL, oy - padT, capW, capH)) return false;
+        //   桌面静止（DDA 无新帧）或抓帧失败时直接保持上一帧：光晕/粒子已是独立渲染层，
+        //   不再需要"复用旧背景重算一遍"来推进它们的动画。
+        if (!CaptureWithPreferredBackend(ox - padL, oy - padT, capW, capH, out _)) return false;
 
         // 【黑帧处置】把"卡片矩形内"与"外扩区"分别统计：
         //   ① 两者都黑 = 背景本来就是黑的（黑壁纸 / 全屏黑视频 / 深色虚拟机桌面）。这是**合法结果**，
@@ -349,7 +305,6 @@ public sealed class FloatScheduleGlassBackdrop
             // 【这里刻意不归还捕获排除】撤销排除后 DWM 会把窗口重新画回捕获画面，紧接着抓到的帧
             //   必然含自身玻璃内容；一旦提交就是"自己折射自己"的递归，且会层层套娃、越陷越深。
             //   宁可保持上一帧（画面暂时不动），也绝不为了"自愈"制造自指。
-            LogBackendThrottled("采样异常：卡片区域被抹成黑块（外扩区正常），保持上一帧并等待排除恢复");
             return false;
         }
 
@@ -359,83 +314,9 @@ public sealed class FloatScheduleGlassBackdrop
         FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, capW, capH, cornerPx,
             padL, padT, w, h, true, transparentCenter: true);
 
-        // 指针光晕：叠在折射结果之上（中部本来就是全透明，不叠的话光晕在那里根本不可见）
-        ApplyPointerGlow(_workBuf!, capW, capH, ox - padL, oy - padT, padL, padT, w, h);
-
         PublishFrame(capW, capH, padL, padT, w, h);
         return true;
     }
-
-    /// <summary>
-    /// 把"光标附近一圈白色光晕"烘焙进折射位图（只在卡片子矩形内画，外扩区反正不显示）。
-    /// 径向二次衰减：中心 40% 白，到半径处衰减到 0；整体强度随"光标是否在卡片内"淡入淡出，
-    /// 位置做低通平滑，避免高回报率鼠标的抖动直接传导到画面。
-    /// 混合按 premul 的 over：out = white·A + dst·(1-A)（源是白色、α=A，故 rgb 分量就是 A·255）。
-    /// </summary>
-    void ApplyPointerGlow(byte[] buf, int bufW, int bufH, int regionX, int regionY,
-        int cardX, int cardY, int cardW, int cardH)
-    {
-        long now = Environment.TickCount64;
-        double dt = _glowTick == 0 ? 0.016 : Math.Clamp((now - _glowTick) / 1000.0, 0.001, 0.2);
-        _glowTick = now;
-
-        bool inCard = false;
-        if (FloatScheduleScreenCapture.TryGetCursorPosition(out int px, out int py))
-        {
-            int lx = px - regionX, ly = py - regionY;   // 缓冲坐标
-            inCard = lx >= cardX && lx < cardX + cardW && ly >= cardY && ly < cardY + cardH;
-            if (inCard || !_glowTracked)
-            {
-                if (!_glowTracked) { _glowX = px; _glowY = py; _glowTracked = true; }
-                else
-                {
-                    double kp = 1 - Math.Exp(-dt / 0.04);   // 位置：40ms 时间常数
-                    _glowX += (px - _glowX) * kp;
-                    _glowY += (py - _glowY) * kp;
-                }
-            }
-        }
-        _glowLevel += ((inCard ? 1 : 0) - _glowLevel) * (1 - Math.Exp(-dt / 0.12));   // 强度：120ms 时间常数
-        if (_glowLevel < 0.004 || !_glowTracked) return;
-
-        double gx = _glowX - regionX, gy = _glowY - regionY;
-        double radius = Math.Min(cardW, cardH) * 0.62;
-        if (radius < 4) return;
-        double peak = GlowPeakAlpha * _glowLevel;
-
-        int x0 = Math.Max(cardX, (int)Math.Floor(gx - radius));
-        int x1 = Math.Min(cardX + cardW, (int)Math.Ceiling(gx + radius) + 1);
-        int y0 = Math.Max(cardY, (int)Math.Floor(gy - radius));
-        int y1 = Math.Min(cardY + cardH, (int)Math.Ceiling(gy + radius) + 1);
-        if (x0 >= x1 || y0 >= y1) return;
-        x1 = Math.Min(x1, bufW);
-        y1 = Math.Min(y1, bufH);
-
-        double invR2 = 1.0 / (radius * radius);
-        for (int y = y0; y < y1; y++)
-        {
-            double dy = y + 0.5 - gy;
-            int row = y * bufW;
-            for (int x = x0; x < x1; x++)
-            {
-                double dx = x + 0.5 - gx;
-                double t2 = (dx * dx + dy * dy) * invR2;
-                if (t2 >= 1) continue;
-                double f = 1 - t2;
-                double a = peak * f * f;   // 二次衰减：中心更集中、边缘更柔
-                if (a <= 0.002) continue;
-                int o = (row + x) * 4;
-                double inv = 1 - a;
-                double w255 = 255 * a;
-                buf[o] = ClampByte(buf[o] * inv + w255);
-                buf[o + 1] = ClampByte(buf[o + 1] * inv + w255);
-                buf[o + 2] = ClampByte(buf[o + 2] * inv + w255);
-                buf[o + 3] = ClampByte(buf[o + 3] * inv + w255);
-            }
-        }
-    }
-
-    static byte ClampByte(double v) => (byte)(v < 0 ? 0 : v > 255 ? 255 : (int)(v + 0.5));
 
     // 采样线程独占的缓冲：按尺寸缓存复用；折射输出优先从 UI 归还的 _spare 取，避免每帧 new。
     void EnsureBuffers(int w, int h)

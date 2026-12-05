@@ -67,6 +67,8 @@ public sealed class FloatScheduleWindowSettings
     public string CustomVideoPath { get; set; } = "";
     /// <summary>果冻效果开关（仅材质=3 液态玻璃生效）。</summary>
     public bool JellyEnabled { get; set; } = false;
+    /// <summary>光感效果开关（仅材质=3 液态玻璃生效）：光标光晕 + 按住时的粒子。</summary>
+    public bool GlowEnabled { get; set; } = true;
     /// <summary>装饰边框开关（材质=3/4 时强制关）。</summary>
     public bool BorderEnabled { get; set; } = false;
     /// <summary>边框预设：0画框 1黑板 2Win7 3XP 4Win10 5Win11 6HarmonyOS。</summary>
@@ -88,4 +90,11 @@ public sealed class FloatScheduleWindowSettings
     /// 必须与卡片配色（文字/底色）使用同一判定，否则深色卡片会套浅色云母，表现为整块发灰的浅色板。
     /// </summary>
     public bool DarkTheme { get; set; }
+
+    /// <summary>
+    /// 液态玻璃下"光标光晕 / 粒子"的颜色（0xAARRGGBB，只用 RGB）：
+    /// 深色主题为白色，浅色主题为 ClassIsland 强调色（"跟随系统"解析出的浅色同样按浅色处理）。
+    /// 由宿主算好放进快照，子进程直接同步给光晕层 <see cref="FloatSchedulePointerGlow"/>。
+    /// </summary>
+    public uint GlowTintArgb { get; set; } = 0xFFFFFFFF;
 }

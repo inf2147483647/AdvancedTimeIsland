@@ -69,6 +69,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         // ---- 初始值（赋回相同值不会触发 INPC，无副作用） ----
         EnableToggle.IsChecked = s?.EnableFloatingSchedule ?? false;
 
+        ThemeModeCombo.SelectedIndex = Math.Clamp((int)(s?.FloatingScheduleThemeMode ?? FloatingScheduleThemeMode.FollowClassIsland), 0, 3);
         FontScaleBox.Value = (decimal)Math.Clamp(Math.Round(s?.FloatingScheduleFontScale ?? 18.0), 8.0, 32.0);
         OpacityBox.Value = (decimal)Math.Clamp(s?.FloatingScheduleOpacity ?? 0.5, 0.0, 1.0);
         ShowTeacherToggle.IsChecked = s?.FloatingScheduleShowTeacher ?? true;
@@ -193,6 +194,12 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
     }
 
     // ==================== 1. 基础外观 ====================
+    private void ThemeModeCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_settings != null && sender is ComboBox cb)
+            _settings.FloatingScheduleThemeMode = (FloatingScheduleThemeMode)Math.Clamp(cb.SelectedIndex, 0, 3);
+    }
+
     private void FontScaleBox_ValueChanged(object? sender, NumericUpDownValueChangedEventArgs e)
     {
         if (_settings != null && e.NewValue is { } v)

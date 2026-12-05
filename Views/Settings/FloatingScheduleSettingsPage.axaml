@@ -46,6 +46,20 @@
             <!-- 1. 基础外观 -->
             <compat:CompatSettingsExpander Header="基础外观"
                                            Description="悬浮窗的外观显示设置">
+                <compat:CompatSettingsExpanderItem Content="主题色"
+                                                   Description="悬浮窗使用浅色还是深色配色。&#10;· 跟随 ClassIsland（默认）：与 ClassIsland 当前主题一致。&#10;· 跟随系统：与 Windows 应用深色模式一致。&#10;会同时影响卡片配色、材质深浅变体，以及光标光晕 / 粒子的颜色（浅色取强调色）。">
+                    <compat:CompatSettingsExpanderItem.Footer>
+                        <ComboBox x:Name="ThemeModeCombo"
+                                  Width="220"
+                                  HorizontalAlignment="Right"
+                                  SelectionChanged="ThemeModeCombo_SelectionChanged">
+                            <ComboBoxItem>浅色</ComboBoxItem>
+                            <ComboBoxItem>深色</ComboBoxItem>
+                            <ComboBoxItem>跟随 ClassIsland（默认）</ComboBoxItem>
+                            <ComboBoxItem>跟随系统</ComboBoxItem>
+                        </ComboBox>
+                    </compat:CompatSettingsExpanderItem.Footer>
+                </compat:CompatSettingsExpanderItem>
                 <compat:CompatSettingsExpanderItem Content="课程名字号"
                                                    Description="课程名字体大小（单位 pt，范围 8 ~ 32，默认 18）；表头/时间/老师文字会按相对差值自动缩放">
                     <compat:CompatSettingsExpanderItem.Footer>

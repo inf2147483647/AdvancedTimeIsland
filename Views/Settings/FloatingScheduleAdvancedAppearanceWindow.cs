@@ -435,6 +435,13 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     Control BuildWindowPanel()
     {
         var p = NewExpander("窗口");
+        // 「光感效果」只在液态玻璃下有意义；材质下拉变化时同步它的显隐（此时该行可能尚未创建）
+        CompatSettingsExpanderItem? glowRow = null;
+        void SyncGlowRow()
+        {
+            if (glowRow != null)
+                glowRow.IsVisible = _s.FloatingScheduleMaterial == FloatingScheduleMaterialType.LiquidGlass;
+        }
         // 材质全平台可选：亚克力已改为跨平台实现（Avalonia 画刷 + 窗口 AcrylicBlur）；
         // macOS 26+ 的液态玻璃由 Apple 官方 Liquid Glass（NSGlassEffectView）绘制。
         bool macGlass = FloatScheduleMacGlassHost.IsSupported;
@@ -442,6 +449,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             (int)_s.FloatingScheduleMaterial, i =>
             {
                 _s.FloatingScheduleMaterial = (FloatingScheduleMaterialType)i;
+                SyncGlowRow();
             },
             out _));
         if (!OperatingSystem.IsWindows())
@@ -455,6 +463,11 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             });
         }
         p.Items.Add(RowToggle("果冻效果", _s.FloatingScheduleJellyEnabled, v => _s.FloatingScheduleJellyEnabled = v));
+        // 光感效果：液态玻璃专属（光晕 / 粒子只在这条折射管线上有意义），选别的材质时整行隐藏
+        glowRow = RowToggle("光感效果", _s.FloatingScheduleGlowEnabled, v => _s.FloatingScheduleGlowEnabled = v);
+        glowRow.Description = "液态玻璃专属：光标移入卡片时浮现一圈光晕，按住左键时增强并从光标附近飘出粒子。关闭后两者都不再出现。";
+        p.Items.Add(glowRow);
+        SyncGlowRow();
         p.Items.Add(RowSlider("圆角程度 (0~10px)", _s.FloatingScheduleCornerRadius, 0, 10, 0.5, v => _s.FloatingScheduleCornerRadius = v, out _));
         p.Items.Add(RowSlider("效果强度 (0~100%)", _s.FloatingScheduleMaterialIntensity * 100, 0, 100, 1, v => _s.FloatingScheduleMaterialIntensity = v / 100.0, out _));
         // 液态玻璃真折射背景的采样率（直接绑定设置，改动即时生效；见设置项 XML 注释）
@@ -639,8 +652,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     Control BuildThemePanel()
     {
         var p = NewExpander("主题");
-        p.Items.Add(RowCombo("主题色", new[] { "浅色", "深色", "跟随 ClassIsland", "跟随系统" },
-            (int)_s.FloatingScheduleThemeMode, i => _s.FloatingScheduleThemeMode = (FloatingScheduleThemeMode)i, out _));
+        p.Items.Add(new TextBlock { Text = "主题色（浅色 / 深色 / 跟随）：请在「时间表悬浮窗 → 基础外观 → 主题色」设置。", FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap });
         p.Items.Add(RowToggle("自定义表格底色", _s.FloatingScheduleTableColorEnabled, v => _s.FloatingScheduleTableColorEnabled = v));
         p.Items.Add(RowColor("表格底色", _s.FloatingScheduleTableColor, v => { _s.FloatingScheduleTableColorEnabled = true; _s.FloatingScheduleTableColor = v; }));
         p.Items.Add(RowToggle("自定义强调色", _s.FloatingScheduleAccentColorEnabled, v => _s.FloatingScheduleAccentColorEnabled = v));
