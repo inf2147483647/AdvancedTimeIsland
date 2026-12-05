@@ -1103,19 +1103,18 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     static IBrush? BuildPreviewRefractedBrush(double left, double top, double z, int w, int h, double corner)
     {
         if (w < 2 || h < 2) return null;
-        var src = SamplePreviewWallpaper(left, top, z, w, h);
+        // 【外扩一圈采样】与真机抓帧一致：折射位移量大于折射带高度，最贴边的像素会把取样点推到卡片外，
+        //   缓冲不扩就会 clamp 成边缘条纹。示例背景是解析生成的，直接连外扩区一起画出来即可。
+        int pad = FloatScheduleScreenCapture.GetRefractionPadding(w, h);
+        int capW = w + pad * 2, capH = h + pad * 2;
+        var src = SamplePreviewWallpaper(left - pad * z, top - pad * z, z, capW, capH);
         var dst = new byte[src.Length];
-        // 参数取自联网核对的公开实现/规格（非拍脑袋）：
-        //   折射带高度 ≤20px、位移幅度 ≈10% 卡片尺寸（kube.io 的物理模型给出"最大位移约 6% 物体尺寸"）、
-        //   色散量 ≈0.7% 尺寸（kube.io: aberr ≈ 0.003·dome + 0.007·edge）、镜面高光取紧致 falloff。
-        double band = Math.Clamp(Math.Min(w, h) * 0.14, 8.0, 20.0);   // 折射带高度（设计经验：UI 控件玻璃厚度 ≤20）
-        double amount = Math.Min(w, h) * 0.10;                        // 最大位移量（≈10% 卡片尺寸）
-        FloatScheduleRefraction.Refract(src, dst, w, h, corner, band, amount,
-            // 与真机抓帧侧同源：depthEffect=false，位移仅取 SDF 梯度（边缘法线），避免"放射状"星芒。
-            // transparentCenter=true：与真机一致 —— 只有贴边一带折射，中部透明（露出示例背景）。
-            depthEffect: false, chromaticAberration: 0.10, highlightStrength: 0.35, highlightAngleDeg: 45, highlightFalloff: 4.0,
-            transparentCenter: true);
-        var bmp = FloatScheduleRefraction.ToBitmap(dst, w, h);
+        FloatScheduleScreenCapture.RefractForCard(src, dst, capW, capH, corner, pad, pad, w, h, true, transparentCenter: true);
+        // 只取卡片子矩形做位图（外扩区不显示）
+        var card = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            Buffer.BlockCopy(dst, ((pad + y) * capW + pad) * 4, card, y * w * 4, w * 4);
+        var bmp = FloatScheduleRefraction.ToBitmap(card, w, h);
         return bmp == null ? null : new ImageBrush(bmp) { Stretch = Stretch.Fill };
     }
 

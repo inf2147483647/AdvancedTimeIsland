@@ -61,6 +61,13 @@
         <EmbeddedResource Include="Assets\app.ico" />
     </ItemGroup>
 
+    <ItemGroup>
+        <!-- 玻璃抓屏后端（DXGI 桌面复制）在共享层，子进程同样需要编译期引用；
+             单文件发布会把 Vortice.Direct3D11/DXGI 及其托管依赖嵌进 exe，运行时无需外部 DLL。 -->
+        <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+        <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    </ItemGroup>
+
     <!-- 液态玻璃采样归中为 GDI 后，子进程不再依赖 Vortice / SharpGen，原有"把共享依赖排除出单文件包"
          的 Target 已无任何匹配项（打包日志显示 0 extern assembly），一并删除。 -->
 

@@ -61,25 +61,34 @@ public static class FloatScheduleRefraction
         // 【性能】transparentCenter 时中部输出全透明，且边缘带的位移采样只朝外法线方向（不会读中部），
         // 因此中部像素无需做"圆角 SDF + 梯度 + 7 抽样色散"这套昂贵计算 —— 直接写 0 跳过。
         // 跳过区的内边界取 折射带 + 最大位移量 + 2px 余量，确保不会误跳任何一个带内像素。
+        // 【必须相对卡片矩形，不能相对缓冲】缓冲可以比卡片大（外扩采样区），此时"中部"指卡片的中部：
+        //   若仍按缓冲尺寸对称计算，跳过区会整体内缩 pad 像素、直接啃掉卡片顶部/左侧的折射带，
+        //   表现为贴边一圈透明缺口。
         int centerSkip = transparentCenter ? (int)Math.Ceiling(rh + refractionAmount + 2) : 0;
-        bool RowInCenter(int yy) => centerSkip > 0 && yy >= centerSkip && yy < h - centerSkip;
+        int cx0 = cardOffsetX + centerSkip, cx1 = cardOffsetX + cw - centerSkip;
+        int cy0 = cardOffsetY + centerSkip, cy1 = cardOffsetY + ch - centerSkip;
+        bool RowInCenter(int yy) => centerSkip > 0 && yy >= cy0 && yy < cy1;
 
         for (int y = 0; y < h; y++)
         {
+            // 【外扩采样区快路径】整行都在卡片矩形之外时，每个像素都必然 sd>0；
+            //   keepOutsidePixels 下它们只需保持源图（开头的 BlockCopy 已直通），整行跳过，省掉 w 次 SDF。
+            //   卡片 200×300、外扩 pad≈68 时，外扩区占了约六成面积，这条对性能影响明显。
+            if (keepOutsidePixels && (y < cardOffsetY || y >= cardOffsetY + ch)) continue;
             double cy = y + 0.5 - centerY;
             // 整行都属于"中部"时：整行置透明，连 x 循环里的边界比较都省掉
             bool rowInCenter = RowInCenter(y);
             if (rowInCenter)
             {
-                int rowStart = (y * w + centerSkip) * 4;
-                int rowEnd = (y * w + (w - centerSkip)) * 4;
+                int rowStart = (y * w + cx0) * 4;
+                int rowEnd = (y * w + cx1) * 4;
                 if (rowEnd > rowStart) Array.Clear(dst, rowStart, rowEnd - rowStart);
             }
             for (int x = 0; x < w; x++)
             {
                 double cx = x + 0.5 - centerX;
                 int o = (y * w + x) * 4;
-                if (rowInCenter && x >= centerSkip && x < w - centerSkip)
+                if (rowInCenter && x >= cx0 && x < cx1)
                     continue;   // 中部像素：上面已整段置 0
 
                 double sd = SdRoundedRect(cx, cy, halfW, halfH, r);
