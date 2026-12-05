@@ -47,6 +47,9 @@ internal sealed class FloatScheduleChildWindow : Window
     // 刷新只做"换背景"，绝不重建内容树（重建是此前把整表压到 2fps 的根因）。
     readonly FloatScheduleGlassBackdrop _glass = new();
     FloatScheduleHighResTicker? _glassTicker;
+    // 指针光晕 / 粒子：独立渲染层，渲染时取光标与窗口位置换算（0 延迟），不经过抓屏管线，
+    // 也挂在卡片外层 → 不受卡片内容每 5 秒整表重建影响。
+    readonly FloatSchedulePointerGlow _glow = new();
 
     public FloatScheduleChildWindow()
     {
@@ -78,7 +81,10 @@ internal sealed class FloatScheduleChildWindow : Window
             BorderThickness = FloatScheduleRenderer.CardBorderThickness,
             Background = new SolidColorBrush(Color.FromArgb(0xCC, 0x2D, 0x2D, 0x30)),
         };
-        Content = _card;
+        // 卡片外套一层 Panel：材质层会反复替换 _card.Child（整表重建 / 材质切换），
+        //   光晕层必须留在卡片之外才不会被一起换掉；它对布局零贡献（MeasureOverride 返回 0）。
+        _glow.OpacitySource = _card;
+        Content = new Panel { Children = { _card, _glow } };
         // 【空窗期占位】Init 只带行为设置，课表渲染模型要等宿主整理完档案才推送；这段时间卡片没有内容，
         //   SizeToContent 会把窗口缩成一小块空白。先挂上"转圈 + 上次尺寸"的占位块，模型到达即移除（见 RenderModel）。
         ShowLoadingPlaceholder();
@@ -2836,6 +2842,10 @@ internal sealed class FloatScheduleChildWindow : Window
         FloatScheduleRenderer.ApplyProgressRatio(refs.BreakProgressHost, refs.BreakProgressIndicator, model.BreakProgressRatio);
         _lastClassRatio = model.ClassProgressRatio;
         _lastBreakRatio = model.BreakProgressRatio;
+        // 指针光晕 / 粒子（独立渲染层）：仅液态玻璃 + 用户开启「光感效果」时启用
+        _glow.CornerRadius = _snap.CornerRadius;
+        _glow.TintArgb = _snap.GlowTintArgb;
+        _glow.Enabled = _snap.Material == 3 && _snap.GlowEnabled;
         PingRenderKeepAlive();   // 内容已重建（画面变化）
     }
 }

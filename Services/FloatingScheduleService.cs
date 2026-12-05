@@ -168,6 +168,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private Window? _window;
     private Border? _containerBorder;
+    // 指针光晕 / 粒子（液态玻璃）：独立渲染层，挂在卡片外层 Panel 上（材质层只替换卡片 Child，不会带走它）
+    private FloatSchedulePointerGlow? _glowAv;
     // 高级外观：窗口透明级别最近一次应用的模式（-1=未应用；避免重复设置触发平台调用）
     private int _lastTransparencyModeAv = -1;
     // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口着色（重复调用会让系统重新合成 → 可见闪烁）
@@ -1049,6 +1051,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
         _windowBackdropCornerRadiusAv = -1;   // 窗口销毁 → 背板裁剪半径需在重建时重新应用
         _containerBorder = null;
+        _glowAv = null;
         _currentProgressIndicator = null;
         _currentProgressHost = null;
         _currentBreakProgressIndicator = null;
@@ -1771,7 +1774,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _containerBorder.PointerMoved += ContainerBorder_PointerMoved;
         _containerBorder.PointerCaptureLost += ContainerBorder_PointerCaptureLost;
 
-        _window.Content = _containerBorder;
+        // 卡片外套一层 Panel：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），
+        //   光晕层必须留在卡片之外才不会被一起换掉；它对布局零贡献（MeasureOverride 返回 0）。
+        _glowAv = new FloatSchedulePointerGlow { OpacitySource = _containerBorder };
+        _window.Content = new Panel { Children = { _containerBorder, _glowAv } };
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
         //   该库只会画 FallbackBrush（纯色）。这里收到通知后重渲染一次 → 自动回退到系统原生背板实现。
@@ -2639,6 +2645,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 });
                 break;
             // ===== 高级外观：内容/边框/主题类变化 → 重建（RefreshSchedule 内含材质应用器 + 卡片几何）=====
+            case nameof(PluginSettings.FloatingScheduleGlowEnabled):
             case nameof(PluginSettings.FloatingScheduleMaterialIntensity):
             case nameof(PluginSettings.FloatingScheduleCustomBackgroundPath):
             case nameof(PluginSettings.FloatingScheduleBorderEnabled):
@@ -2833,6 +2840,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
         _windowBackdropCornerRadiusAv = -1;   // 窗口销毁 → 背板裁剪半径需在重建时重新应用
         _containerBorder = null;
+        _glowAv = null;
             _rootContent = null;
             _lastAppliedClickThrough = false;
             _avWindowStylesCallbackAv = null;
@@ -5450,6 +5458,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 (int)_settings.FloatingScheduleBorderPreset,
                 _settings.FloatingScheduleBorderColorEnabled,
                 _settings.FloatingScheduleBorderColor);
+            // 指针光晕 / 粒子（独立渲染层）：仅液态玻璃 + 用户开启「光感效果」时启用
+            if (_glowAv != null)
+            {
+                _glowAv.CornerRadius = _settings.FloatingScheduleCornerRadius;
+                _glowAv.TintArgb = ResolveGlowTintArgbAv();
+                _glowAv.Enabled = matAv == 3 && _settings.FloatingScheduleGlowEnabled;
+            }
             _rootContent = root;
             _currentFpsTextAv = refs.FpsText;
             _currentProgressHost = refs.ClassProgressHost;
@@ -6101,6 +6116,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             CustomBackgroundPath = _settings.FloatingScheduleCustomBackgroundPath,
             CustomVideoPath = _settings.FloatingScheduleCustomVideoPath,
             JellyEnabled = _settings.FloatingScheduleJellyEnabled && mat == 3,
+            GlowEnabled = _settings.FloatingScheduleGlowEnabled && mat == 3,
             BorderEnabled = borderOn,
             BorderPreset = (int)_settings.FloatingScheduleBorderPreset,
             BorderColorEnabled = _settings.FloatingScheduleBorderColorEnabled,
@@ -6110,7 +6126,21 @@ public class FloatingScheduleService : IHostedService, IDisposable
             GlassVSync = _settings.FloatingScheduleGlassVSync,
             TintArgb = tintArgb,
             DarkTheme = ResolveFloatingDarkThemeAv(),
+            GlowTintArgb = ResolveGlowTintArgbAv(),
         };
+    }
+
+    /// <summary>
+    /// 光标光晕 / 粒子的颜色：深色主题保持白色；浅色主题（含"跟随系统"解析出的浅色）取强调色。
+    /// 强调色与课表本身同源（自定义优先，否则跟随 ClassIsland 强调色），保证与卡片配色一致。
+    /// </summary>
+    private uint ResolveGlowTintArgbAv()
+    {
+        if (ResolveFloatingDarkThemeAv()) return 0xFFFFFFFF;
+        var accent = _settings.FloatingScheduleAccentColorEnabled
+            ? FloatScheduleRenderer.FromArgb(_settings.FloatingScheduleAccentColor)
+            : GetAccentColor();
+        return 0xFF000000u | ((uint)accent.R << 16) | ((uint)accent.G << 8) | accent.B;
     }
 
     /// <summary>
