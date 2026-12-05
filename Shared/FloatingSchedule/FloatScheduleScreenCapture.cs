@@ -20,6 +20,7 @@ public static class FloatScheduleScreenCapture
     const uint WDA_MONITOR = 0x00000001;
     const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     const int SM_REMOTESESSION = 0x1000;
+    const int VK_LBUTTON = 0x01;
     const int SM_XVIRTUALSCREEN = 0x4C;
     const int SM_YVIRTUALSCREEN = 0x4D;
     const int SM_CXVIRTUALSCREEN = 0x4E;
@@ -78,6 +79,7 @@ public static class FloatScheduleScreenCapture
     [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
@@ -189,6 +191,13 @@ public static class FloatScheduleScreenCapture
         x = pt.X;
         y = pt.Y;
         return true;
+    }
+
+    /// <summary>鼠标左键当前是否按下（异步键盘状态，不需要窗口有焦点）。非 Windows 恒为 false。</summary>
+    public static bool IsLeftButtonDown()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     }
 
     /// <summary>等待 DWM 完成一次合成：让刚设置的捕获亲和性真正反映到桌面合成帧上。</summary>

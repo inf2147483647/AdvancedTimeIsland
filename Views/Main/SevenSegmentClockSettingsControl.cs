@@ -20,7 +20,7 @@ public class SevenSegmentClockSettingsControl : ComponentBase<SevenSegmentClockS
     private ColorPicker? _accentColorPicker;
     private ToggleSwitch? _separatorBlinkToggle;
     private Slider? _zoomSlider;
-    private TextBlock? _zoomValueTextBlock;
+    private TextBox? _zoomValueBox;
     private ToggleSwitch? _animationToggle;
 
     private readonly List<TextBlock> _labelTextBlocks = new();
@@ -73,15 +73,13 @@ public class SevenSegmentClockSettingsControl : ComponentBase<SevenSegmentClockS
         };
         zoomRow.Children.Add(_zoomSlider);
 
-        _zoomValueTextBlock = new TextBlock
-        {
-            Text = SevenSegmentClockSettings.DefaultZoom.ToString("0.00"),
-            FontSize = 12,
-            MinWidth = 32,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _labelTextBlocks.Add(_zoomValueTextBlock);
-        zoomRow.Children.Add(_zoomValueTextBlock);
+        // 滑块右侧为可输入的文本框（而非只读文本），支持键盘键入数值做精细调控。
+        _zoomValueBox = SliderValueBox.Create(
+            SevenSegmentClockSettings.MinZoom,
+            SevenSegmentClockSettings.MaxZoom,
+            SevenSegmentClockSettings.DefaultZoom,
+            0.01);
+        zoomRow.Children.Add(_zoomValueBox);
 
         appearancePanel.Children.Add(zoomRow);
         appearancePanel.Children.Add(CreateDescription("整体缩放数码管尺寸，范围 0.6~1.0，默认 0.8，步长 0.01。"));
@@ -206,21 +204,11 @@ public class SevenSegmentClockSettingsControl : ComponentBase<SevenSegmentClockS
                 Settings.SeparatorBlink = _separatorBlinkToggle.IsChecked ?? false;
         }
 
-        if (_zoomSlider != null)
+        if (_zoomSlider != null && _zoomValueBox != null)
         {
             _zoomSlider.Value = Settings.Zoom;
-            UpdateZoomValueText(Settings.Zoom);
-            _zoomSlider.PropertyChanged += (_, args) =>
-            {
-                if (args.Property != Slider.ValueProperty)
-                {
-                    return;
-                }
-
-                // 滑块按 0.01 步长取值，取整避免浮点误差累积
-                Settings.Zoom = Math.Round(args.GetNewValue<double>(), 2);
-                UpdateZoomValueText(Settings.Zoom);
-            };
+            // 滑块与右侧文本框双向同步：键入合法数值即时写回设置，失焦 / 回车时按 0.01 步长规范化
+            SliderValueBox.Bind(_zoomSlider, _zoomValueBox, 0.01, zoom => Settings.Zoom = zoom);
         }
 
         if (_animationToggle != null)
@@ -228,14 +216,6 @@ public class SevenSegmentClockSettingsControl : ComponentBase<SevenSegmentClockS
             _animationToggle.IsChecked = Settings.EnableTransitionAnimation;
             _animationToggle.IsCheckedChanged += (_, _) =>
                 Settings.EnableTransitionAnimation = _animationToggle.IsChecked ?? false;
-        }
-    }
-
-    private void UpdateZoomValueText(double zoom)
-    {
-        if (_zoomValueTextBlock != null)
-        {
-            _zoomValueTextBlock.Text = zoom.ToString("0.00");
         }
     }
 
@@ -268,6 +248,7 @@ public class SevenSegmentClockSettingsControl : ComponentBase<SevenSegmentClockS
         }
 
         if (_showSecondsToggle != null) _showSecondsToggle.Foreground = textBrush;
+        if (_zoomValueBox != null) _zoomValueBox.Foreground = textBrush;
         if (_skewModeToggle != null) _skewModeToggle.Foreground = textBrush;
         if (_separatorBlinkToggle != null) _separatorBlinkToggle.Foreground = textBrush;
         if (_animationToggle != null) _animationToggle.Foreground = textBrush;

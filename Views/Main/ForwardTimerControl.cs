@@ -151,6 +151,25 @@ public class ForwardTimerControl : ComponentBase<ForwardTimerSettings>
 
         Settings.PropertyChanged += OnSettingsChanged;
 
+        // VM 在构造函数里就算好了文案，而订阅发生在其后，收不到那次通知；
+        // 这里同步推一次初始状态，避免首帧停在 "Loading..." 直到第一次时钟 tick。
+        if (vm.IsNotStarted)
+        {
+            SetText(tbText1, "");
+            SetText(tbName, "");
+            SetText(tbText3, "正向计时器未开始");
+            SetText(tbTime, "");
+            SetText(tbText4, "");
+        }
+        else
+        {
+            SetText(tbText1, vm.Text1Display);
+            SetText(tbName, vm.NameDisplay);
+            SetText(tbText3, vm.Text3Display);
+            SetText(tbTime, vm.TimeDisplay);
+            SetText(tbText4, vm.Text4Display);
+        }
+
         UpdateText1Style(Settings.Text1FontColor, Settings.Text1EnableCustomFontSize ? Settings.Text1FontSize : 0);
         UpdateNameStyle(Settings.NameFontColor, Settings.NameEnableCustomFontSize ? Settings.NameFontSize : 0);
         UpdateText3Style(Settings.Text3FontColor, Settings.Text3EnableCustomFontSize ? Settings.Text3FontSize : 0);

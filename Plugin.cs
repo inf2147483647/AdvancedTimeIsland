@@ -635,6 +635,7 @@ public class Plugin : PluginBase
         // 宿主窗口防隐藏（"规避拦截"里的"保护宿主窗口"）：50ms 自检宿主 HWND，被外部隐藏/移屏时恢复。
         services.AddHostedService<Services.HostWindowGuardService>();
         KickFloatingScheduleStartFallback();
+        services.AddHostedService<Services.AitComponentRevealService>();
         services.AddHostedService<StartupDelayService>();
         services.AddHostedService<Services.FontSizeSyncService>();
         services.AddHostedService<Services.SemesterStartService>();
