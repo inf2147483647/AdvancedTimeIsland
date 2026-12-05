@@ -29,6 +29,9 @@ public static class FloatScheduleScreenCapture
     public struct RECT { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct BITMAPINFOHEADER
     {
         public int biSize, biWidth, biHeight;
@@ -74,6 +77,7 @@ public static class FloatScheduleScreenCapture
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
     [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
@@ -118,14 +122,23 @@ public static class FloatScheduleScreenCapture
     public static bool IsRegionFullyOnScreen(int x, int y, int w, int h)
     {
         if (w <= 0 || h <= 0) return false;
+        if (!TryGetVirtualScreenBounds(out int vx, out int vy, out int vw, out int vh)) return true;
+        return x >= vx && y >= vy && x + w <= vx + vw && y + h <= vy + vh;
+    }
+
+    /// <summary>虚拟桌面（所有显示器并集）的屏幕坐标范围。取不到时返回 false。</summary>
+    public static bool TryGetVirtualScreenBounds(out int x, out int y, out int w, out int h)
+    {
+        x = y = w = h = 0;
         try
         {
-            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if (vw <= 0 || vh <= 0) return true;
-            return x >= vx && y >= vy && x + w <= vx + vw && y + h <= vy + vh;
+            x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         }
-        catch { return true; }
+        catch { return false; }
+        return w > 0 && h > 0;
     }
 
     /// <summary>
@@ -165,6 +178,17 @@ public static class FloatScheduleScreenCapture
     public static bool IsRemoteSession()
     {
         try { return GetSystemMetrics(SM_REMOTESESSION) != 0; } catch { return false; }
+    }
+
+    /// <summary>系统光标位置（屏幕物理像素）。非 Windows 返回 false —— 调用方据此不画指针效果。</summary>
+    public static bool TryGetCursorPosition(out int x, out int y)
+    {
+        x = y = 0;
+        if (!OperatingSystem.IsWindows()) return false;
+        if (!GetCursorPos(out POINT pt)) return false;
+        x = pt.X;
+        y = pt.Y;
+        return true;
     }
 
     /// <summary>等待 DWM 完成一次合成：让刚设置的捕获亲和性真正反映到桌面合成帧上。</summary>
@@ -229,14 +253,41 @@ public static class FloatScheduleScreenCapture
         int cardOffsetX, int cardOffsetY, int cardW, int cardH, bool keepOutsidePixels,
         bool transparentCenter = false)
     {
-        double band = Math.Clamp(Math.Min(cardW, cardH) * 0.14, 8.0, 20.0);
-        double amount = Math.Min(cardW, cardH) * 0.10;
+        GetRefractionMetrics(cardW, cardH, out double band, out double amount);
         FloatScheduleRefraction.Refract(src, dst, w, h, cornerPx, band, amount,
             // depthEffect 必须为 false：叠加"由中心指向该点"的径向分量会让位移朝中心收束，
             // 呈现星芒状放射（与预期不符）。只用 SDF 梯度（边缘外法线）→ 透镜效应局限在贴边一带，
             // 卡片中部不变形、四角沿圆角弧心呈扇形发散（上游 Kyant 通用 lens() 的默认值也是 false）。
-            depthEffect: false, chromaticAberration: 0.10, highlightStrength: 0.35, highlightAngleDeg: 45, highlightFalloff: 4.0,
+            depthEffect: false, chromaticAberration: ChromaticAberration, highlightStrength: 0.35, highlightAngleDeg: 45, highlightFalloff: 4.0,
             cardOffsetX: cardOffsetX, cardOffsetY: cardOffsetY, cardW: cardW, cardH: cardH,
             keepOutsidePixels: keepOutsidePixels, transparentCenter: transparentCenter);
+    }
+
+    /// <summary>
+    /// 折光参数（真机抓帧与设置页预览共用，改一处必须同步另一处）：
+    ///   band   = 折射带高度（玻璃"厚度"），≈13% 短边，钳制 7~18px —— 带越窄，边缘那道折射光带越细；
+    ///   amount = 最大位移量（折光"强度"），≈22% 短边。
+    /// 【位移方向恒为"向内"】折射内核取 <c>d = -circleMap(1 - depth/rh) * amount</c>，d 为负、梯度朝外，
+    ///   于是取样点朝卡片中心移动：depth→0（最贴边）偏移最大 = amount，带的内边界处衰减到 0。
+    ///   也就是说"最靠边的像素看到的是卡片内部更深处的内容"，边缘由此呈透镜压缩。
+    /// </summary>
+    public static void GetRefractionMetrics(int cardW, int cardH, out double band, out double amount)
+    {
+        band = Math.Clamp(Math.Min(cardW, cardH) * 0.13, 7.0, 18.0);
+        amount = Math.Min(cardW, cardH) * 0.22;
+    }
+
+    /// <summary>折射内核使用的色散强度（`GetRefractionPadding` 依赖它，改这里即两处同步）。</summary>
+    public const double ChromaticAberration = 0.10;
+
+    /// <summary>
+    /// 外扩采样边距：位移方向是向内的，唯一会把取样点推向外侧的是 7 抽样色散
+    /// （offset 再叠加 <c>d · chromaticAberration</c>，正向抽样最多外移 ≈ amount·0.10），再给 2px 余量。
+    /// 因此这里的边距只与 amount 有关、与 band 无关 —— 不要沿用 "band + amount" 那种按带宽估算的写法。
+    /// </summary>
+    public static int GetRefractionPadding(int cardW, int cardH)
+    {
+        GetRefractionMetrics(cardW, cardH, out _, out double amount);
+        return (int)Math.Ceiling(amount * ChromaticAberration + 2);
     }
 }

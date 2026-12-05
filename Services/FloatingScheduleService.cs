@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -2244,10 +2244,17 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _dragStartScreenPxAv = _window.PointToScreen(e.GetPosition(_window));
             // 【硬化】位移基准取 Win32 真实窗口矩形（权威值）而非托管 Position 缓存：
             //   即使按下流程里还有别处写过 Position，位移起点也永远是"窗口此刻真实所在位置"，结构上不再可能瞬移。
-            var dragHwndAv = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-            _dragStartWindowPxAv = dragHwndAv != IntPtr.Zero && GetWindowRect(dragHwndAv, out var dragStartRectAv)
-                ? new PixelPoint(dragStartRectAv.Left, dragStartRectAv.Top)
-                : _window.Position;
+            // 【macOS/非 Windows】user32!GetWindowRect 在其它平台不存在，调用会抛 DllNotFoundException 把整段起拖流程炸掉
+            //   （被下面的 catch 吞掉 → 直接 EndDragAv，表现为"按下毫无反应、完全拖不动"）。
+            //   故只在 Windows 取 Win32 矩形；其它平台直接用托管 Position（Avalonia.Native 的 Position 与 PointToScreen
+            //   同为屏幕坐标点，位移计算口径一致）。
+            _dragStartWindowPxAv = _window.Position;
+            if (OperatingSystem.IsWindows())
+            {
+                var dragHwndAv = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (dragHwndAv != IntPtr.Zero && GetWindowRect(dragHwndAv, out var dragStartRectAv))
+                    _dragStartWindowPxAv = new PixelPoint(dragStartRectAv.Left, dragStartRectAv.Top);
+            }
             StartGlassVSyncAv();              // 位移帧同步：拖动开始时启动渲染帧节拍（位置与背景在同一渲染帧提交）
             _glassFrameSyncSessionAv++;       // 新一次拖动：作废上一次拖动遗留的异步"位置提交"任务
 

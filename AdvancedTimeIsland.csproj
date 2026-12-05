@@ -48,6 +48,11 @@
             <ExcludeAssets>runtime; native</ExcludeAssets>
         </PackageReference>
         <PackageReference Include="Markdig" Version="1.3.2" />
+        <!-- 悬浮窗玻璃抓屏后端：DXGI 桌面复制（DDA）。GDI BitBlt 必须阻塞一个合成周期
+             （240Hz 下 4.3ms、60Hz 下 16.6ms），换 DDA 后取帧 1~2ms 且拿到的是刚上屏那一帧。
+             仅做 Win32 桌面的 D3D11/DXGI 互操作，不引入任何游戏/渲染框架。 -->
+        <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+        <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
     </ItemGroup>
 
     <ItemGroup>

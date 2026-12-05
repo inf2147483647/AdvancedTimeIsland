@@ -46,6 +46,9 @@ public static class FloatScheduleDisplayRefresh
     /// <summary>取窗口所在显示器刷新率（Hz）；取不到返回 0。</summary>
     public static int GetRefreshRate(IntPtr hwnd)
     {
+        // 【非 Windows】user32!MonitorFromWindow 不存在：每次调用都要抛一次 DllNotFoundException 再被吞掉，
+        //   拖动开始 / 跨屏拖动会反复走这条异常路径。直接返回 0 让调用方按 60Hz 兜底。
+        if (!OperatingSystem.IsWindows()) return 0;
         try
         {
             var hMonitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);

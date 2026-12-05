@@ -10,6 +10,9 @@
 #
 # 打包结束后会在 cipx\checksum.md 生成本次产出插件包的 MD5 校验值，
 # 每个包一行，格式为 ClassIsland 可识别的 CLASSISLAND_PKG_MD5 注释。
+# 随后把 cipx 发布目录打成 ISO 镜像 cipx\AdvancedTimeIsland-plugins.iso
+# （系统内置 IMAPI2FS，ISO9660 + Joliet；无 oscdimg/xorriso 也能出盘）。
+# ISO 生成失败只打印警告并标记 SKIPPED，不影响打包结果。
 #
 # 性能优化说明：
 #   - 去掉了脚本开头的 build-server shutdown（原本前后各一次，共两次）；
@@ -493,6 +496,99 @@ function New-ChecksumFile {
     Write-Host "Checksum file: $checksumPath"
 }
 
+function New-IsoImage {
+    param(
+        [string]$SourceDir,
+        [string]$IsoPath,
+        [string]$VolumeName = "ADVANCEDTIMEISLAND"
+    )
+
+    if (-not (Test-Path -LiteralPath $SourceDir)) {
+        Write-Host "Skipping ISO: source directory not found - $SourceDir"
+        return $false
+    }
+
+    # 目标镜像就在 SourceDir 里：先删掉旧文件，否则它会被自己打进镜像。
+    if (Test-Path -LiteralPath $IsoPath) { Remove-Item -LiteralPath $IsoPath -Force }
+
+    try {
+        # ImageStream 是"无类型 COM 对象"，PowerShell 不能直接调 IStream.Read：
+        # 用一小段 C# 先 QueryInterface(IStream)，再按块拷进文件。
+        if (-not ("AtitIso" -as [type])) {
+            Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+public static class AtitIso
+{
+    public static long CopyToFile(object comStream, string path)
+    {
+        IntPtr unk = Marshal.GetIUnknownForObject(comStream);
+        try
+        {
+            Guid iid = new Guid("0000000c-0000-0000-C000-000000000046");
+            IntPtr pStream;
+            int hr = Marshal.QueryInterface(unk, ref iid, out pStream);
+            if (hr != 0) throw new COMException("QueryInterface(IStream) failed", hr);
+            try
+            {
+                var s = (IStream)Marshal.GetTypedObjectForIUnknown(pStream, typeof(IStream));
+                byte[] buf = new byte[65536];
+                IntPtr read = Marshal.AllocHGlobal(4);
+                long total = 0;
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
+                    {
+                        while (true)
+                        {
+                            Marshal.WriteInt32(read, 0);
+                            s.Read(buf, buf.Length, read);
+                            int n = Marshal.ReadInt32(read);
+                            if (n <= 0) break;
+                            fs.Write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                    return total;
+                }
+                finally { Marshal.FreeHGlobal(read); }
+            }
+            finally { Marshal.Release(pStream); }
+        }
+        finally { Marshal.Release(unk); }
+    }
+}
+'@
+        }
+
+        $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+        try {
+            # 3 = ISO9660 + Joliet（Joliet 才能保留 net8.0-compat 这类长文件名）
+            $fsi.FileSystemsToCreate = 3
+            $fsi.VolumeName = $VolumeName
+            # includeBaseDirectory = false → 源目录内容直接落在 ISO 根下
+            $fsi.Root.AddTree((Resolve-Path -LiteralPath $SourceDir).Path, $false)
+            $result = $fsi.CreateResultImage()
+            $bytes = [AtitIso]::CopyToFile($result.ImageStream, $IsoPath)
+        }
+        finally {
+            if ($null -ne $fsi) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($fsi) | Out-Null }
+        }
+
+        $sizeMB = [math]::Round($bytes / 1MB, 2)
+        Write-Host "`nISO image: $IsoPath ($sizeMB MB)"
+        return $true
+    }
+    catch {
+        # ISO 只是附带交付物：IMAPI2FS 不可用（精简系统 / 服务被禁用）不应让打包失败
+        Write-Host "WARNING: ISO image skipped - $($_.Exception.Message)"
+        return $false
+    }
+}
+
 Write-Host "AdvancedTimeIsland Plugin Build Script"
 Write-Host "======================================"
 
@@ -531,6 +627,12 @@ try {
         $checksumTimer = [System.Diagnostics.Stopwatch]::StartNew()
         New-ChecksumFile -OutputDir $cipxDir -PackageNames $packageNames
         Add-StageTime "checksum" $checksumTimer
+
+        # 发布目录整体出 ISO（挂载即可取包；内容 = cipx 目录下的包与 checksum.md）
+        $isoTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $isoOk = New-IsoImage -SourceDir $cipxDir -IsoPath (Join-Path $cipxDir "AdvancedTimeIsland-plugins.iso")
+        Add-StageTime "iso" $isoTimer
+        $results["ISO image"] = $(if ($isoOk) { 'SUCCESS' } else { 'SKIPPED' })
     }
 
     Write-Host "`n========================================"
