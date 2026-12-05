@@ -28,7 +28,9 @@ public sealed class FloatSchedulePointerGlow : Control
     sealed class Particle
     {
         public double X, Y;      // 屏幕物理像素
-        public double VX, VY;    // 漂移速度（物理像素/秒），创建时定死、全程不变
+        public double VX, VY;    // 当前速度向量（每 0.1s 重新指向光标）
+        public double Speed;     // 本粒子的漂移速度（10~15 物理像素/秒，创建时随机定死）
+        public double RetargetAcc;   // 距下一次"朝光标重新定向"的累计时长
         public double Age;       // 已存活时长（秒）
     }
 
@@ -45,9 +47,12 @@ public sealed class FloatSchedulePointerGlow : Control
     const double GlowLevelTau = 0.12;
 
     // ---- 粒子 ----
-    const double ParticleRate = 14.0;        // 每秒生成数
+    const double ParticleRate = 32.0;        // 每秒生成数
     const double ParticleLife = 1.0;         // 寿命（秒）
-    const double ParticleSpeed = 3.0;        // 漂移速度（屏幕物理像素/秒）
+    /// <summary>粒子朝光标漂移的速度区间（屏幕物理像素/秒），创建时每个粒子随机取一个。</summary>
+    const double ParticleSpeedMin = 30.0, ParticleSpeedMax = 70.0;
+    /// <summary>朝光标重新定向的周期（秒）。</summary>
+    const double ParticleRetargetInterval = 0.1;
     const double ParticlePeakAlpha = 0.60;   // 峰值不透明度
     const double ParticleRadiusPx = 2.2;     // 粒子半径（物理像素）
     const double ParticleFieldScale = 0.65;  // 出生圆半径 = 光晕半径 × 该系数
@@ -172,15 +177,19 @@ public sealed class FloatSchedulePointerGlow : Control
         => FloatScheduleScreenCapture.TryGetCursorPosition(out px, out py);
 
     /// <summary>把系统光标换算成控件本地坐标（DIP）。</summary>
-    bool TryGetCursorLocal(out double lx, out double ly)
+    bool TryGetCursorLocal(out double lx, out double ly) => TryGetCursorLocal(out lx, out ly, out _, out _);
+
+    /// <summary>同时给出屏幕物理坐标（粒子重新定向要用原始屏幕坐标）。</summary>
+    bool TryGetCursorLocal(out double lx, out double ly, out int screenX, out int screenY)
     {
         lx = ly = 0;
+        screenX = screenY = 0;
         if (TopLevel.GetTopLevel(this) is not Window w) return false;
-        if (!TryGetCursorScreen(out int px, out int py)) return false;
+        if (!TryGetCursorScreen(out screenX, out screenY)) return false;
         double sc = Scale;
         var origin = w.Position;
-        lx = (px - origin.X) / sc;
-        ly = (py - origin.Y) / sc;
+        lx = (screenX - origin.X) / sc;
+        ly = (screenY - origin.Y) / sc;
         return true;
     }
 
@@ -198,16 +207,14 @@ public sealed class FloatSchedulePointerGlow : Control
 
         bool cursorMoved = false;
         bool inCard = false;
-        if (TryGetCursorLocal(out double lx, out double ly))
+        bool hasCursor = TryGetCursorLocal(out double lx, out double ly, out int cx, out int cy);
+        if (hasCursor)
         {
             inCard = lx >= 0 && lx < Bounds.Width && ly >= 0 && ly < Bounds.Height;
-            if (TryGetCursorScreen(out int cx, out int cy))
+            if (cx != _lastCursorX || cy != _lastCursorY)
             {
-                if (cx != _lastCursorX || cy != _lastCursorY)
-                {
-                    _lastCursorX = cx; _lastCursorY = cy;
-                    cursorMoved = true;
-                }
+                _lastCursorX = cx; _lastCursorY = cy;
+                cursorMoved = true;
             }
         }
 
@@ -234,7 +241,7 @@ public sealed class FloatSchedulePointerGlow : Control
         }
         else _press = _pressTarget;
 
-        bool particlesAlive = UpdateParticles(dt, pressed);
+        bool particlesAlive = UpdateParticles(dt, pressed, hasCursor, cx, cy);
 
         if (cursorMoved || particlesAlive || pressed
             || Math.Abs(_level - levelBefore) > 0.002
@@ -244,12 +251,13 @@ public sealed class FloatSchedulePointerGlow : Control
 
     /// <summary>
     /// 粒子生成与推进：按住时每秒 14 个，出生点均匀落在「光晕半径 × 0.65」的圆内；
-    /// 寿命 1 秒（0~0.2s 渐显到 60%、0.2~0.4s 保持、0.4~1.0s 渐隐到 0），全程 3px/s 朝创建时定死的随机方向漂移。
+    /// 寿命 1 秒（0~0.2s 渐显到 60%、0.2~0.4s 保持、0.4~1.0s 渐隐到 0）；漂移速度每个粒子在 10~15 px/s 间随机，
+    /// 方向每 0.1s 重新指向鼠标指针（跟随光标，光标移动时粒子会改变朝向）。
     /// 位置是屏幕坐标，所以窗口移动不会拖着粒子跑。返回是否仍有粒子需要绘制。
     /// </summary>
-    bool UpdateParticles(double dt, bool pressed)
+    bool UpdateParticles(double dt, bool pressed, bool hasCursor, int cursorX, int cursorY)
     {
-        if (pressed && TryGetCursorScreen(out int px, out int py))
+        if (pressed && hasCursor)
         {
             double radiusPx = Math.Min(Bounds.Width, Bounds.Height) * GlowRadiusScale * Scale;
             double field = radiusPx * ParticleFieldScale;
@@ -260,14 +268,16 @@ public sealed class FloatSchedulePointerGlow : Control
                 // 圆内均匀分布：半径取 sqrt(u)，否则粒子会明显堆在圆心
                 double r = field * Math.Sqrt(Random.Shared.NextDouble());
                 double ang = Random.Shared.NextDouble() * Math.PI * 2;
-                double dir = Random.Shared.NextDouble() * Math.PI * 2;
-                _particles.Add(new Particle
+                var p = new Particle
                 {
-                    X = px + Math.Cos(ang) * r,
-                    Y = py + Math.Sin(ang) * r,
-                    VX = Math.Cos(dir) * ParticleSpeed,
-                    VY = Math.Sin(dir) * ParticleSpeed,
-                });
+                    X = cursorX + Math.Cos(ang) * r,
+                    Y = cursorY + Math.Sin(ang) * r,
+                    Speed = ParticleSpeedMin + Random.Shared.NextDouble() * (ParticleSpeedMax - ParticleSpeedMin),
+                    // 相位打散：不要让所有粒子在同一帧一起转向（那会出现整片同步抖动）
+                    RetargetAcc = Random.Shared.NextDouble() * ParticleRetargetInterval,
+                };
+                AimAtCursor(p, cursorX, cursorY);   // 出生即朝向光标
+                _particles.Add(p);
             }
         }
         else _spawnAcc = 0;   // 松开即清空累加，避免下次按下瞬间一次爆出一堆
@@ -277,10 +287,29 @@ public sealed class FloatSchedulePointerGlow : Control
             var p = _particles[i];
             p.Age += dt;
             if (p.Age >= ParticleLife) { _particles.RemoveAt(i); continue; }
+            if (hasCursor)
+            {
+                p.RetargetAcc += dt;
+                while (p.RetargetAcc >= ParticleRetargetInterval)
+                {
+                    p.RetargetAcc -= ParticleRetargetInterval;
+                    AimAtCursor(p, cursorX, cursorY);
+                }
+            }
             p.X += p.VX * dt;
             p.Y += p.VY * dt;
         }
         return _particles.Count > 0;
+    }
+
+    /// <summary>把粒子的速度方向重新指向鼠标指针（速度大小不变）。已压在指针上时保持原方向，避免除零。</summary>
+    static void AimAtCursor(Particle p, double cursorX, double cursorY)
+    {
+        double dx = cursorX - p.X, dy = cursorY - p.Y;
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len < 0.001) return;
+        p.VX = dx / len * p.Speed;
+        p.VY = dy / len * p.Speed;
     }
 
     /// <summary>粒子的透明度曲线：0.2s 渐显到 60% → 0.2s 保持 → 0.6s 渐隐到 0。</summary>
