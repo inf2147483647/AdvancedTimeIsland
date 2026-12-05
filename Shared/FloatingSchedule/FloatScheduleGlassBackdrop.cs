@@ -76,11 +76,14 @@ public sealed class FloatScheduleGlassBackdrop
     // 只覆盖卡片本身，所以光晕也只在光标进入卡片矩形时淡入。
     long _glowTick;
     double _glowLevel;        // 0~1 当前强度（淡入淡出用）
+    double _glowPress;        // 0~1 按下增益（按住缓慢增强、松开缓慢回落）
     double _glowX, _glowY;    // 平滑后的光标位置（屏幕物理像素）
     bool _glowTracked;        // 是否已捕捉到过光标
 
-    /// <summary>指针光晕峰值不透明度（用户指定最高 40%）。</summary>
+    /// <summary>悬停时的指针光晕峰值不透明度（用户指定最高 40%）。</summary>
     const double GlowPeakAlpha = 0.40;
+    /// <summary>按住左键时的额外增益：0.40 → 0.65（≈1.625 倍），松开后缓慢回落到悬停水平。</summary>
+    const double GlowPressGain = 0.625;
     // 抓屏后端：DDA 会话（null = 当前不可用，每 2 秒重试一次）
     FloatScheduleDesktopDuplication? _dda;
     long _ddaRetryTick;

@@ -436,6 +436,17 @@ public static class FloatScheduleMaterialApplier
                 }
             });
         }
+        // 亚克力式边缘高光（复用亚克力的"亮度层 + 内描边"配方）：垂直渐变的内描边，
+        // 顶部亮白、向下转暗、最底部是一道低透明黑 —— "上面亮下面暗"正是 Win11 亚克力边缘的观感，
+        // 比均匀白描边更有"一圈玻璃厚度"的实感。折射 / 近似两条路径都叠。
+        // 厚度固定 2px（1px 时渐变几乎看不出层次），强度上限 0.95（留一点余量，避免与镜面 rim 叠成白色硬边）。
+        grid.Children.Add(new Border
+        {
+            CornerRadius = cr,
+            IsHitTestVisible = false,
+            BorderThickness = new Thickness(2.0),
+            BorderBrush = MakeAcrylicEdgeBrush(0.72 + 0.23 * it),
+        });
         grid.Children.Add(Ring(cr, 1, refracted ? (byte)0x2E : (byte)(0x66 + 0x33 * it), 0xFF, 0xFF, 0xFF));   // ⑤ 1px 镜面 rim（折射路径 α=0x2E 对齐 Apple CSS 的 border rgba(255,255,255,0.18)）
         // ⑥ 顶部镜面高光：必须**沿圆角弧线**走，不能用"顶部对齐 + 固定高度 2.5px 的色条"——
         //    条本身高度远小于圆角半径，Border 只能把圆角压成扁椭圆，两端于是露出一段不跟弧线的直线（用户反馈的"白线不契合圆角"）。
@@ -540,6 +551,26 @@ public static class FloatScheduleMaterialApplier
                 new GradientStop(Color.FromArgb(a0, 0xFF, 0xFF, 0xFF), 0),
                 new GradientStop(Color.FromArgb((byte)(a0 * 0.55), 0xFF, 0xFF, 0xFF), 0.06),
                 new GradientStop(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 0.18),
+            }
+        };
+    }
+
+    // 亚克力式边缘高光（"上面亮下面暗"）：垂直渐变描边。顶部接近亚克力的亮度层（白 ~55%），
+    // 中段快速衰减，底部收成一道低透明黑，边缘因此有明确的受光面与背光面，而不是一圈均匀白线。
+    private static LinearGradientBrush MakeAcrylicEdgeBrush(double strength)
+    {
+        double s = Math.Clamp(strength, 0, 1);
+        byte A(double a) => (byte)Math.Clamp((int)(255 * a * s), 0, 255);
+        return new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0.5, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(0.5, 1, RelativeUnit.Relative),
+            GradientStops =
+            {
+                new GradientStop(Color.FromArgb(A(0.55), 0xFF, 0xFF, 0xFF), 0.00),   // 顶：亮白
+                new GradientStop(Color.FromArgb(A(0.24), 0xFF, 0xFF, 0xFF), 0.32),   // 上中：衰减
+                new GradientStop(Color.FromArgb(A(0.06), 0xFF, 0xFF, 0xFF), 0.62),   // 下中：几乎透明
+                new GradientStop(Color.FromArgb(A(0.30), 0x00, 0x00, 0x00), 1.00),   // 底：转暗（亚克力背光面）
             }
         };
     }

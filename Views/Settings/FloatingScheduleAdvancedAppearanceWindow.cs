@@ -967,16 +967,14 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         return Row(label, n);
     }
 
+    // 滑块右侧为可输入的文本框（而非只读文本）：可键盘键入数值做精细调控，与滑块双向同步。
     CompatSettingsExpanderItem RowSlider(string label, double val, double min, double max, double step, Action<double> set, out Slider slider)
     {
         var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, MinWidth = 220 };
         var s = new Slider { Minimum = min, Maximum = max, Value = val, Width = 160, TickFrequency = step };
-        var tb = new TextBlock { Text = val.ToString("0.##", CultureInfo.InvariantCulture), VerticalAlignment = VerticalAlignment.Center, Width = 48 };
-        s.PropertyChanged += (_, e) =>
-        {
-            if (e.Property == Slider.ValueProperty) { set(s.Value); tb.Text = s.Value.ToString("0.##", CultureInfo.InvariantCulture); RebuildPreview(); PersistNow(); }
-        };
-        sp.Children.Add(s); sp.Children.Add(tb);
+        var box = SliderValueBox.Create(min, max, val, step);
+        SliderValueBox.Bind(s, box, step, v => { set(v); RebuildPreview(); PersistNow(); });
+        sp.Children.Add(s); sp.Children.Add(box);
         slider = s; return Row(label, sp);
     }
 
