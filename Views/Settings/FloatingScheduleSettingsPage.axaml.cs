@@ -94,8 +94,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         EnhancedToggle.IsChecked = (s?.FloatingScheduleRandomTitleEnhanced ?? false) && (s?.FloatingScheduleRandomTitle ?? false);
         EnhancedItem.IsEnabled = s?.FloatingScheduleRandomTitle ?? false;
         PreventCaptureToggle.IsChecked = s?.FloatingSchedulePreventCapture ?? false;
-        IgnoreExternalCloseToggle.IsChecked = s?.FloatingScheduleIgnoreExternalClose ?? false;
-        AntiHideToggle.IsChecked = s?.FloatingScheduleAntiHide ?? false;
+        AntiInterceptToggle.IsChecked = s?.FloatingScheduleAntiIntercept ?? false;
         ProtectHostWindowToggle.IsChecked = s?.FloatingScheduleProtectHostWindow ?? false;
 
         IndependentToggle.IsChecked = s?.FloatingScheduleIndependentProcess ?? false;
@@ -427,16 +426,10 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
             _settings.FloatingSchedulePreventCapture = PreventCaptureToggle.IsChecked == true;
     }
 
-    private void IgnoreExternalCloseToggle_Changed(object? sender, RoutedEventArgs e)
+    private void AntiInterceptToggle_Changed(object? sender, RoutedEventArgs e)
     {
         if (_settings != null)
-            _settings.FloatingScheduleIgnoreExternalClose = IgnoreExternalCloseToggle.IsChecked == true;
-    }
-
-    private void AntiHideToggle_Changed(object? sender, RoutedEventArgs e)
-    {
-        if (_settings != null)
-            _settings.FloatingScheduleAntiHide = AntiHideToggle.IsChecked == true;
+            _settings.FloatingScheduleAntiIntercept = AntiInterceptToggle.IsChecked == true;
     }
 
     private void ProtectHostWindowToggle_Changed(object? sender, RoutedEventArgs e)

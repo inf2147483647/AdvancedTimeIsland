@@ -541,8 +541,10 @@ internal sealed class FloatScheduleChildWindow : Window
             return;
         }
         _glass.PreventCapture = _snap.PreventCapture;
-        if (!_glass.CaptureAndRefract(hwnd, w, h, _glassCornerPx))
+        if (!_glass.CaptureAndRefract(hwnd, w, h, _glassCornerPx, out bool idle))
         {
+            // 桌面真的静止（DDA 没有新合成帧）：正常的空闲帧，保持上一帧即可，不算失败、也不重同步参数。
+            if (idle) return;
             // 【必须自愈】抓帧会被拒（采样尺寸与窗口矩形不一致 / 区域越界 / 黑帧）→ 请 UI 线程重新同步采样参数。
             //   否则缓存尺寸一旦与窗口实际尺寸不符就会永久抓不到帧（背景冻结在旧画面上，且不会自行恢复）。
             RequestGlassParamResync();

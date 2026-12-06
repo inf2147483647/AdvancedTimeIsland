@@ -443,8 +443,10 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
                 glowRow.IsVisible = _s.FloatingScheduleMaterial == FloatingScheduleMaterialType.LiquidGlass;
         }
         // 材质全平台可选：亚克力已改为跨平台实现（Avalonia 画刷 + 窗口 AcrylicBlur）；
-        // macOS 26+ 的液态玻璃由 Apple 官方 Liquid Glass（NSGlassEffectView）绘制。
+        // 液态玻璃在 macOS 26+ 由 Apple 官方 Liquid Glass（NSGlassEffectView）绘制，
+        // 在鸿蒙 API 26+ 由官方「沉浸光感」系统材质（uiMaterial.ImmersiveMaterial）绘制。
         bool macGlass = FloatScheduleMacGlassHost.IsSupported;
+        bool harmonyGlass = FloatScheduleHarmonyGlassHost.IsSupported;
         p.Items.Add(RowCombo("窗口材质", new[] { "半透明", "云母", "亚克力", "液态玻璃", "古卷（实验性）", "自定义图片", "视频" },
             (int)_s.FloatingScheduleMaterial, i =>
             {
@@ -456,7 +458,9 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         {
             p.Items.Add(new TextBlock
             {
-                Text = macGlass
+                Text = harmonyGlass
+                    ? "本机为 HarmonyOS：「液态玻璃」由系统沉浸光感材质（uiMaterial 官方 API）绘制；「亚克力」使用 Avalonia 画刷 + 系统 blur-behind；「云母」依赖 Windows 壁纸采样，在此回退亚克力。"
+                    : macGlass
                     ? "本机为 macOS 26+：「液态玻璃」由系统 Liquid Glass（Apple 官方 API）绘制；「亚克力」使用 Avalonia 画刷 + 系统 blur-behind；「云母」依赖 Windows 壁纸采样，在此回退亚克力。"
                     : "「亚克力」使用 Avalonia 画刷 + 系统 blur-behind，在所有 Avalonia 支持的平台可用；「云母」依赖 Windows 壁纸采样，在此回退亚克力。",
                 FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
@@ -751,13 +755,13 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         var (root, _) = FloatScheduleRenderer.Build(model);
         // 与真实悬浮窗 FloatingScheduleService.ResolveMaterialAv 保持一致：
         // 亚克力全平台可用（Avalonia 画刷 + 窗口 AcrylicBlur）；云母在不可用平台（非 Windows）回退亚克力；
-        // 液态玻璃仅 macOS 26+ 走系统 Liquid Glass（预览仍用自绘近似）。
+        // 液态玻璃仅 macOS 26+ / 鸿蒙 API 26+ 走系统官方材质（预览仍用自绘近似）。
         int mat = (int)_s.FloatingScheduleMaterial;
         if (!OperatingSystem.IsWindows())
         {
             if (mat == 1) mat = 2;
             if (mat == 4 || mat == 5 || mat == 6) mat = 0;
-            if (mat == 3 && !FloatScheduleMacGlassHost.IsSupported) mat = 0;
+            if (mat == 3 && !FloatScheduleMacGlassHost.IsSupported && !FloatScheduleHarmonyGlassHost.IsSupported) mat = 0;
         }
         else if (!_s.EnableExperimentalFeatures && (mat == 4 || mat == 5)) mat = 0;   // 液态玻璃(3) 已转正
         // 背景透卡：云母/亚克力/液态玻璃需要"背后内容"才成立。编辑器是不透明窗口，采不到真实桌面，

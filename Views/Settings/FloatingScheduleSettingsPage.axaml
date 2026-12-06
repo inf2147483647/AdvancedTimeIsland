@@ -275,7 +275,7 @@
 
             <!-- 4. 规避拦截（主开关已移入展开部分第一项，折叠栏头只作分组标题） -->
             <compat:CompatSettingsExpander Header="规避拦截（AdvancedTimeIslandFloatScheduleHide）"
-                                           Description="随机窗口名、增强随机、阻止截图与不响应外部关闭等规避弹窗拦截工具的设置">
+                                           Description="随机窗口名、增强随机、阻止截图与对抗拦截等规避弹窗拦截工具的设置">
                 <compat:CompatSettingsExpanderItem Content="随机窗口名"
                                                    Description="为了防止弹窗拦截工具把时间表悬浮窗拦截，建议开启此项。">
                     <compat:CompatSettingsExpanderItem.Footer>
@@ -298,18 +298,11 @@
                                       IsCheckedChanged="PreventCaptureToggle_Changed" />
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
-                <compat:CompatSettingsExpanderItem Content="不响应外部关闭"
-                                                   Description="开启后，系统或其它程序向悬浮窗发送的关闭信号（WM_CLOSE、Alt+F4 触发的 SC_CLOSE 等）会被忽略，悬浮窗不会关闭或隐藏。任务管理器的“结束任务”等强制终止无法拦截。">
+                <compat:CompatSettingsExpanderItem Content="对抗拦截"
+                                                   Description="同时拦截两类手段：① 外部程序向悬浮窗发送关闭信号（WM_CLOSE、Alt+F4 触发的 SC_CLOSE 等）——直接忽略，不关闭也不隐藏；② 关不掉时改用的软屏蔽（ShowWindow/SW_HIDE、最小化、DWM 遮蔽、移出屏幕）——每 50 毫秒自检并恢复显示（不抢焦点），2 秒内被拦截超过 2 次则暂停恢复并逐步加长冷却（10 秒起，最长 60 秒），宁可暂时不显示也不产生高频亮/灭闪烁。两者必须同时开启才挡得住希沃管家一类管理软件，故合并为一个开关。任务管理器的“结束任务”等强制终止与进程挂起无法防御。">
                     <compat:CompatSettingsExpanderItem.Footer>
-                        <ToggleSwitch x:Name="IgnoreExternalCloseToggle"
-                                      IsCheckedChanged="IgnoreExternalCloseToggle_Changed" />
-                    </compat:CompatSettingsExpanderItem.Footer>
-                </compat:CompatSettingsExpanderItem>
-                <compat:CompatSettingsExpanderItem Content="防隐藏窗口（对抗拦截）"
-                                                   Description="每 50 毫秒检查一次悬浮窗：被外部隐藏、最小化、DWM 遮蔽或移出屏幕时自动恢复（不抢焦点）。内置抗频闪保护——2 秒内被拦截超过 2 次即暂停恢复并逐步加长冷却（10 秒起，最长 60 秒），宁可暂时不显示，也不产生高频亮/灭闪烁。进程挂起与强制终止无法防御。">
-                    <compat:CompatSettingsExpanderItem.Footer>
-                        <ToggleSwitch x:Name="AntiHideToggle"
-                                      IsCheckedChanged="AntiHideToggle_Changed" />
+                        <ToggleSwitch x:Name="AntiInterceptToggle"
+                                      IsCheckedChanged="AntiInterceptToggle_Changed" />
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
             </compat:CompatSettingsExpander>
@@ -318,7 +311,7 @@
             <compat:CompatSettingsExpander Header="宿主保护（ClassIslandAgainst）"
                                            Description="独立于悬浮窗的规避设置，单独控制 ClassIsland 主窗口的防隐藏保护">
                 <compat:CompatSettingsExpanderItem Content="保护宿主窗口（对抗拦截）"
-                                                   Description="独立开关：被外部程序隐藏（ShowWindow/SW_HIDE）、DWM 遮蔽或移出屏幕时，50ms 内恢复宿主主窗口。不恢复用户主动最小化，也不拦截关闭。与悬浮窗的「防隐藏窗口」互不影响。">
+                                                   Description="独立开关，与悬浮窗的「对抗拦截」互不影响。① 防隐藏：被外部程序隐藏（ShowWindow/SW_HIDE）、DWM 遮蔽或移出屏幕时，50ms 内恢复宿主主窗口；② 丢弃关闭信号：外部程序直接发往主窗口的 WM_CLOSE 会被忽略。点右上角关闭按钮、Alt+F4、ClassIsland 自身的退出入口与更新重启均正常生效。不恢复用户主动最小化。">
                     <compat:CompatSettingsExpanderItem.Footer>
                         <ToggleSwitch x:Name="ProtectHostWindowToggle"
                                       IsCheckedChanged="ProtectHostWindowToggle_Changed" />
