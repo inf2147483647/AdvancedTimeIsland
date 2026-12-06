@@ -77,6 +77,21 @@ public static class FloatScheduleMacGlassHost
     }
 
     /// <summary>
+    /// 【UI 线程】macOS 上所有材质共用的窗口外观修正：窗口本身透明 + 内容容器按圆角裁剪。
+    /// 不能只依赖 <c>Window.TransparencyLevelHint</c>：Avalonia.Native 在 <c>SystemDecorations=None</c>
+    /// 或切换材质/透明级别时会把 NSWindow 背景色写回不透明系统色，窗口级模糊（AcrylicBlur →
+    /// NSVisualEffectView）又按窗口矩形直角铺满 —— 两者叠加的表现就是"既没有圆角也没有半透明"
+    /// （Windows 有 DWM 背板圆角兜底，所以看不出来）。幂等，可反复调用。
+    /// </summary>
+    public static void ApplyWindowChrome(IntPtr nsWindow, double cornerRadius)
+    {
+        if (!_isMac || nsWindow == IntPtr.Zero) return;
+        MacGlass.MakeWindowTransparent(nsWindow);
+        MacGlass.MakeViewTransparent(MacGlass.Send(nsWindow, MacGlass.Sel.contentView));
+        MacGlass.ApplyContentCornerRadius(nsWindow, cornerRadius);
+    }
+
+    /// <summary>
     /// 【UI 线程】把悬浮窗交给系统液态玻璃绘制。
     /// 返回 true 表示已挂上（调用方不再叠任何自绘玻璃层）；false 表示不可用，调用方回退自绘近似。
     /// </summary>
@@ -198,6 +213,8 @@ public static class FloatScheduleMacGlassHost
         [DllImport(LibObjC, EntryPoint = "objc_msgSend")] internal static extern void SendVoidDouble(IntPtr receiver, IntPtr sel, double v);
         [DllImport(LibObjC, EntryPoint = "objc_msgSend")] internal static extern void SendVoidNUInt(IntPtr receiver, IntPtr sel, nuint v);
         [DllImport(LibObjC, EntryPoint = "objc_msgSend")] internal static extern void SendVoidByte(IntPtr receiver, IntPtr sel, byte v);
+        [DllImport(LibObjC, EntryPoint = "objc_msgSend")] internal static extern nuint SendNUInt(IntPtr receiver, IntPtr sel);
+        [DllImport(LibObjC, EntryPoint = "objc_msgSend")] internal static extern IntPtr SendPtrNUInt(IntPtr receiver, IntPtr sel, nuint index);
 
         internal static class Sel
         {
@@ -211,6 +228,12 @@ public static class FloatScheduleMacGlassHost
             internal static readonly IntPtr setTintColor = sel_registerName("setTintColor:");
             internal static readonly IntPtr setOpaque = sel_registerName("setOpaque:");
             internal static readonly IntPtr setBackgroundColor = sel_registerName("setBackgroundColor:");
+            internal static readonly IntPtr setWantsLayer = sel_registerName("setWantsLayer:");
+            internal static readonly IntPtr layer = sel_registerName("layer");
+            internal static readonly IntPtr setMasksToBounds = sel_registerName("setMasksToBounds:");
+            internal static readonly IntPtr subviews = sel_registerName("subviews");
+            internal static readonly IntPtr count = sel_registerName("count");
+            internal static readonly IntPtr objectAtIndex = sel_registerName("objectAtIndex:");
             internal static readonly IntPtr clearColor = sel_registerName("clearColor");
             internal static readonly IntPtr colorWithSRGBRed = sel_registerName("colorWithSRGBRed:green:blue:alpha:");
             internal static readonly IntPtr processInfo = sel_registerName("processInfo");
@@ -259,6 +282,44 @@ public static class FloatScheduleMacGlassHost
             if (colorCls == IntPtr.Zero) return;
             IntPtr clear = Send(colorCls, Sel.clearColor);
             if (clear != IntPtr.Zero) SendVoid(nsWindow, Sel.setBackgroundColor, clear);
+        }
+
+        // 窗口内容容器（AutoFitContentView，切换窗口装饰/透明级别后可能被 Avalonia 换掉）裁成圆角：
+        // 窗口级模糊（AcrylicBlur → NSVisualEffectView）是按窗口矩形直角铺满的，不裁剪就永远看不到卡片圆角。
+        internal static void ApplyContentCornerRadius(IntPtr nsWindow, double radius)
+        {
+            IntPtr view = Send(nsWindow, Sel.contentView);
+            if (view == IntPtr.Zero) return;
+            SendVoidByte(view, Sel.setWantsLayer, 1);
+            IntPtr layer = Send(view, Sel.layer);
+            if (layer == IntPtr.Zero) return;
+            SendVoidDouble(layer, Sel.setCornerRadius, Math.Max(0, radius));
+            SendVoidByte(layer, Sel.setMasksToBounds, 1);
+        }
+
+        // NSView / CALayer 默认 opaque=YES：合成器会忽略卡片背景那 50% 的 alpha，
+        // 把它与黑底混成"不透明的深色"——表现就是"有圆角但完全没有半透明"。
+        // 内容容器与它的子视图（Avalonia 的渲染视图 / Metal 层）都要显式放开 alpha 合成。
+        internal static void MakeViewTransparent(IntPtr view)
+        {
+            if (view == IntPtr.Zero) return;
+            SendVoidByte(view, Sel.setOpaque, 0);
+            SendVoidByte(view, Sel.setWantsLayer, 1);
+            IntPtr layer = Send(view, Sel.layer);
+            if (layer != IntPtr.Zero) SendVoidByte(layer, Sel.setOpaque, 0);
+
+            IntPtr kids = Send(view, Sel.subviews);
+            if (kids == IntPtr.Zero) return;
+            nuint n = SendNUInt(kids, Sel.count);
+            for (nuint i = 0; i < n; i++)
+            {
+                IntPtr kid = SendPtrNUInt(kids, Sel.objectAtIndex, i);
+                if (kid == IntPtr.Zero) continue;
+                SendVoidByte(kid, Sel.setOpaque, 0);
+                SendVoidByte(kid, Sel.setWantsLayer, 1);
+                IntPtr kidLayer = Send(kid, Sel.layer);
+                if (kidLayer != IntPtr.Zero) SendVoidByte(kidLayer, Sel.setOpaque, 0);
+            }
         }
     }
 }

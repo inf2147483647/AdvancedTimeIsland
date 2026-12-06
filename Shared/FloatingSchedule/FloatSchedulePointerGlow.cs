@@ -129,7 +129,7 @@ public sealed class FloatSchedulePointerGlow : Control
         {
             if (Math.Abs(_cornerRadius - value) < 0.001) return;
             _cornerRadius = value;
-            UpdateClip();
+            UpdateClip(Bounds.Size);   // 已布局时立即生效；未布局则由下一次 Arrange 按 finalSize 设置
             InvalidateVisual();
         }
     }
@@ -179,15 +179,27 @@ public sealed class FloatSchedulePointerGlow : Control
     /// <summary>把系统光标换算成控件本地坐标（DIP）。</summary>
     bool TryGetCursorLocal(out double lx, out double ly) => TryGetCursorLocal(out lx, out ly, out _, out _);
 
+    /// <summary>
+    /// 卡片左上角的屏幕物理坐标。直接问平台（ClientToScreen），不读 <c>Window.Position</c> 缓存：
+    /// 窗口被外部程序移动 / 恢复（防隐藏守卫、窗口管理工具）时托管缓存可能还没同步，
+    /// 那时光晕与粒子会整体错位，甚至在本该不可见的位置继续亮着。
+    /// </summary>
+    bool TryGetCardOriginPx(out PixelPoint origin)
+    {
+        origin = default;
+        if (VisualRoot == null) return false;
+        origin = this.PointToScreen(new Point(0, 0));
+        return true;
+    }
+
     /// <summary>同时给出屏幕物理坐标（粒子重新定向要用原始屏幕坐标）。</summary>
     bool TryGetCursorLocal(out double lx, out double ly, out int screenX, out int screenY)
     {
         lx = ly = 0;
         screenX = screenY = 0;
-        if (TopLevel.GetTopLevel(this) is not Window w) return false;
+        if (!TryGetCardOriginPx(out var origin)) return false;
         if (!TryGetCursorScreen(out screenX, out screenY)) return false;
         double sc = Scale;
-        var origin = w.Position;
         lx = (screenX - origin.X) / sc;
         ly = (screenY - origin.Y) / sc;
         return true;
@@ -196,8 +208,16 @@ public sealed class FloatSchedulePointerGlow : Control
     void OnTick()
     {
         if (!_enabled) return;
-        // 窗口隐藏 / 贴边滑出过渡期间不推进（与抓屏采样一致），恢复后继续
-        if (!IsEffectivelyVisible) return;
+        // 窗口隐藏 / 贴边滑出过渡期间不推进（与抓屏采样一致）；顺便把状态清干净，
+        // 免得外部把窗口藏一会儿再恢复（防隐藏守卫等）之后，残留的粒子与增益凭空出现。
+        if (!IsEffectivelyVisible)
+        {
+            if (_particles.Count > 0) { _particles.Clear(); _spawnAcc = 0; }
+            _level = 0;
+            _press = _pressFrom = _pressTarget = 0;
+            _pressTime = GlowPressDuration;
+            return;
+        }
         if (_opacitySource != null && Math.Abs(Opacity - _opacitySource.Opacity) > 0.001)
             Opacity = _opacitySource.Opacity;
 
@@ -324,9 +344,8 @@ public sealed class FloatSchedulePointerGlow : Control
     }
 
     /// <summary>按卡片的圆角重算裁剪区域（Control.Clip 在两种 Avalonia 版本上都接受圆角矩形几何）。</summary>
-    void UpdateClip()
+    void UpdateClip(Size size)
     {
-        var size = Bounds.Size;
         double r = size.Width <= 0 || size.Height <= 0
             ? 0
             : Math.Clamp(_cornerRadius, 0, Math.Min(size.Width, size.Height) / 2);
@@ -342,7 +361,10 @@ public sealed class FloatSchedulePointerGlow : Control
     protected override Size ArrangeOverride(Size finalSize)
     {
         var result = base.ArrangeOverride(finalSize);
-        UpdateClip();
+        // 【必须用 finalSize】ArrangeOverride 执行时控件的 Bounds 还是上一轮的值：
+        //   用 Bounds 会让裁剪区永远慢一步（裁剪矩形停留在首次 / 占位时的小尺寸），
+        //   表现为光晕与粒子只在卡片靠上的一块区域里出现、下面被一条水平直边切掉。
+        UpdateClip(finalSize);
         return result;
     }
 
@@ -373,7 +395,11 @@ public sealed class FloatSchedulePointerGlow : Control
         base.Render(context);
         if (!_enabled) return;
         if (Bounds.Width < 4 || Bounds.Height < 4) return;
-        if (!TryGetCursorLocal(out double gx, out double gy)) return;
+        // 原点每帧现取（同一帧内光晕与粒子共用），窗口被外部移动后也不会错位
+        if (!TryGetCardOriginPx(out var origin)) return;
+        if (!TryGetCursorScreen(out int cursorPx, out int cursorPy)) return;
+        double sc = Scale;
+        double gx = (cursorPx - origin.X) / sc, gy = (cursorPy - origin.Y) / sc;
 
         double radius = Math.Min(Bounds.Width, Bounds.Height) * GlowRadiusScale;
         if (radius < 4) return;
@@ -388,11 +414,9 @@ public sealed class FloatSchedulePointerGlow : Control
 
         if (_particles.Count == 0) return;
         var tint = FloatScheduleRenderer.FromArgb(_tintArgb);
-        double dot = ParticleRadiusPx / Scale;
+        double dot = ParticleRadiusPx / sc;
         if (dot < 0.5) dot = 0.5;
         // 粒子位置是屏幕坐标：绘制时再换算，窗口移动 / 拖动不会让粒子跟着跑
-        double sc = Scale;
-        var origin = (TopLevel.GetTopLevel(this) as Window)?.Position ?? default;
         for (int i = 0; i < _particles.Count; i++)
         {
             var p = _particles[i];

@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -321,6 +321,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private CancellationTokenSource? _edgeEvalCtsAv;    // 取消防抖中的延迟评估
     private CancellationTokenSource? _backdropCornerRebuildCtsAv;   // 圆角变化 → 重建窗口/子进程的防抖
     private double _windowBackdropCornerRadiusAv = -1;   // 当前进程内窗口创建时使用的背板裁剪半径
+    private DispatcherTimer? _macChromeRetryTimerAv;      // macOS：等渲染视图挂上后再校准 opaque 的有限重试
+    private int _macChromeRetryLeftAv;
     // 【贴边滑移动画·帧率优化】原 async Task.Delay(16) 循环：Task.Delay 受系统时钟分辨率（~15.6ms）影响，
     //  实际帧距 ≈ 16+15.6 ≈ 32ms → 仅 ~30fps 且续体调度有抖动。改用 DispatcherPriority.Render 的
     //  DispatcherTimer（Avalonia 官方动画同款模式）：每个渲染帧 Tick 一次，与 DWM 合成节拍对齐 → 满帧率平滑滑动。
@@ -1676,6 +1678,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         //   后者是"窗口客户区尺寸真的变了"的权威信号，任一先到都会按最终尺寸重算一次。
         _window.LayoutUpdated += (_, _) => RefreshEdgeGeometryOnResizeAv();
         _window.Resized += (_, _) => RefreshEdgeGeometryOnResizeAv();
+        // 【macOS】窗口真正显示后 contentView 才就绪，补一次"窗口透明 + 圆角裁剪"（其它平台内部直接早退）。
+        _window.Opened += (_, _) =>
+        {
+            ApplyMacWindowChromeAv();
+            ScheduleMacChromeRetryAv();
+        };
         _window.Opened += (_, _) =>
         {
 #if WINDOWS
@@ -2684,6 +2692,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 // 圆角还想联动云母/亚克力背板的裁剪半径；该半径由 Avalonia 在窗口渲染目标创建时固定
                 // （Win32PlatformOptions.WinUICompositionBackdropCornerRadius），运行中改值必须重建窗口/子进程。
                 Dispatcher.UIThread.Post(RefreshSchedule);
+                // macOS 没有 DWM 背板，圆角直接由内容容器 layer 裁剪 → 立即按新半径刷新，不用等重建
+                Dispatcher.UIThread.Post(ApplyMacWindowChromeAv);
                 ScheduleBackdropCornerRebuildAv();
                 break;
             case nameof(PluginSettings.EnableExperimentalFeatures):
@@ -5447,8 +5457,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 // 内容内边距内移（材质层需铺满整卡，避免非半透明材质出现空心边框）
                 contentPadding: new Thickness(_settings.FloatingScheduleMarginLeft, _settings.FloatingScheduleMarginTop, _settings.FloatingScheduleMarginRight, _settings.FloatingScheduleMarginBottom),
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3,
-                // macOS 26+：液态玻璃交给系统 Liquid Glass 绘制（GDI 抓屏折射仅 Windows 可用）
-                osGlass: FloatScheduleMacGlassHost.IsSupported,
+                // 系统官方玻璃材质：macOS 26+ → Apple Liquid Glass；鸿蒙 API 26+ → 沉浸光感（GDI 抓屏折射仅 Windows 可用）
+                osGlass: FloatScheduleMacGlassHost.IsSupported || FloatScheduleHarmonyGlassHost.IsSupported,
                 videoPath: _settings.FloatingScheduleCustomVideoPath);
             // 材质切换 → 窗口透明级别联动（云母需 Mica、亚克力需 AcrylicBlur）
             ApplyWindowTransparencyAv();
@@ -5564,7 +5574,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     /// 液态玻璃(3) 已转正，不再受实验性开关限制。
     /// 非 Windows：云母需要系统壁纸采样（Windows 专属）→ 与 Win10 无云母时一致，回退亚克力；
     /// 亚克力为跨平台实现（Avalonia AcrylicBlur 透明级别 + Avalonia 画刷叠层）；
-    /// 液态玻璃在 macOS 26+ 交给系统 Liquid Glass，其余非 Windows 平台仍回退半透明。</summary>
+    /// 液态玻璃在 macOS 26+ 交给系统 Liquid Glass、在鸿蒙 API 26+ 交给官方沉浸光感材质，
+    /// 其余非 Windows 平台仍回退半透明。</summary>
     private int ResolveMaterialAv()
     {
         var m = (int)_settings.FloatingScheduleMaterial;
@@ -5572,7 +5583,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             if (m == 1) return 2;   // 云母不可用 → 亚克力（与 Win10 的 ResolveOsMaterial 同一规则）
             if (m == 2) return 2;
-            if (m == 3 && FloatScheduleMacGlassHost.IsSupported) return 3;
+            if (m == 3 && (FloatScheduleMacGlassHost.IsSupported || FloatScheduleHarmonyGlassHost.IsSupported)) return 3;
             return 0;
         }
         if (!_settings.EnableExperimentalFeatures && (m == 4 || m == 5)) return 0;
@@ -5599,7 +5610,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void StartGlassTimerAv()
     {
         if (_glassTickerAv != null) return;
-        // 抓屏折射依赖 GDI BitBlt（仅 Windows）；macOS 26+ 由系统 Liquid Glass 接管，其余平台回退近似层。
+        // 抓屏折射依赖 GDI BitBlt（仅 Windows）；macOS 26+ / 鸿蒙 API 26+ 由系统官方玻璃材质接管，其余平台回退近似层。
         if (!OperatingSystem.IsWindows()) return;
         // 高精度节拍器替代 DispatcherTimer：后者 Windows 后端粒度约 15.6ms，240Hz 会被硬卡到 60Hz 上下。
         // 采样仍在 UI 线程发起、抓帧折射仍在后台线程（见 RefreshGlassBackdropAvAsync）。
@@ -5831,8 +5842,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
             return;
         }
         _glassAv.PreventCapture = _glassPreventCaptureAv;
-        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv))
+        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv, out bool idle))
         {
+            // 桌面真的静止（DDA 没有新合成帧）：这是正常的空闲帧，保持上一帧即可。
+            // 绝不能走下面的"失败自愈"——那会每 10 秒打一条"采样连续失败"的假日志，
+            // 还会反复触发参数重同步（白做一次刷新）。
+            if (idle) return;
             // 【必须自愈】抓帧会被拒（采样尺寸与窗口矩形不一致 / 抓帧区域越界 / 黑帧）——
             //   旧实现只在 Commit 里才发现"缓存尺寸 ≠ 实际尺寸"并顺手刷新参数；现在抓帧阶段就拒帧，
             //   若这里不回头重新同步参数，缓存尺寸一旦与窗口实际尺寸不符就会**永久**抓不到帧：
@@ -5947,11 +5962,18 @@ public class FloatingScheduleService : IHostedService, IDisposable
             {
                 const int PortableAcrylicMode = 3;   // 3 = Avalonia AcrylicBlur（与 Windows 的 0/1/2 不冲突）
                 int portableMode = m == 2 ? PortableAcrylicMode : 0;
-                if (_lastTransparencyModeAv == portableMode) return;
-                _lastTransparencyModeAv = portableMode;
-                _window.TransparencyLevelHint = portableMode == PortableAcrylicMode
-                    ? new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None }
-                    : new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
+                bool levelChanged = _lastTransparencyModeAv != portableMode;
+                if (levelChanged)
+                {
+                    _lastTransparencyModeAv = portableMode;
+                    _window.TransparencyLevelHint = portableMode == PortableAcrylicMode
+                        ? new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None }
+                        : new[] { WindowTransparencyLevel.Transparent, WindowTransparencyLevel.None };
+                }
+                // 【macOS 必补】透明级别一改，平台就把 NSWindow 背景色重写成不透明的系统色；而窗口级模糊
+                //   （AcrylicBlur → NSVisualEffectView）又是按窗口矩形直角铺满的。这里直接改 NSWindow：
+                //   背景透明 + 内容容器按设置圆角裁剪，卡片的圆角与半透明才真的能看见。幂等，代价几微秒。
+                ApplyMacWindowChromeAv();
                 return;
             }
             // 系统材质背板（云母 / 亚克力）：云母在无云母的系统上由 ResolveOsMaterial 降级为亚克力。
@@ -6025,6 +6047,54 @@ public class FloatingScheduleService : IHostedService, IDisposable
             };
         }
         catch (Exception ex) { _logger.LogDebug(ex, "ApplyWindowTransparencyAv 异常（忽略）"); }
+    }
+
+    /// <summary>
+    /// 【macOS】把窗口本身设为透明，并把内容容器按设置里的圆角裁剪。
+    /// 只靠 <see cref="Window.TransparencyLevelHint"/> 不够：Avalonia.Native 在应用
+    /// <c>SystemDecorations=None</c>、切换透明级别/材质后会把 NSWindow 背景色写回不透明系统色，
+    /// 而窗口级模糊（AcrylicBlur → NSVisualEffectView）按窗口矩形直角铺满 —— 表现就是
+    /// macOS 上悬浮窗"既没有圆角也没有半透明"（Windows 由 DWM 背板圆角兜底，所以看不出来）。
+    /// 幂等且很便宜（几次 objc msgSend），可放心在材质/布局变化时反复调用。
+    /// </summary>
+    private void ApplyMacWindowChromeAv()
+    {
+        if (!OperatingSystem.IsMacOS() || _window == null) return;
+        var nsWindow = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (nsWindow == IntPtr.Zero) return;   // 窗口尚未 Show：Opened 里还会补一次
+        FloatScheduleMacGlassHost.ApplyWindowChrome(
+            nsWindow, Math.Clamp(_settings.FloatingScheduleCornerRadius, 0, 10));
+    }
+
+    /// <summary>
+    /// 【macOS】Avalonia 的渲染视图 / Metal 层是在**首帧渲染时**才挂到 contentView 上的，
+    /// 窗口刚 Opened 那一刻子视图还是空的 —— 那一次 opaque 设置只作用在空容器上，卡片仍然不透明，
+    /// 表现为"刚初始化时没有半透明，动一下设置就又有了"（下一次 Apply 才补到真正的渲染层）。
+    /// 这里用短周期有限重试覆盖 surface 创建时刻（80ms × 12 ≈ 1s），窗口销毁即停。
+    /// </summary>
+    private void ScheduleMacChromeRetryAv()
+    {
+        if (!OperatingSystem.IsMacOS() || _macChromeRetryTimerAv != null) return;
+        _macChromeRetryLeftAv = 12;
+        // 用 1 参数构造 + Interval/Tick：跨版本 Avalonia 都兼容（4 参数构造只在较新版本才有）
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(80) };
+        timer.Tick += (_, _) =>
+        {
+            if (_window == null)
+            {
+                _macChromeRetryTimerAv?.Stop();
+                _macChromeRetryTimerAv = null;
+                return;
+            }
+            ApplyMacWindowChromeAv();
+            if (--_macChromeRetryLeftAv <= 0)
+            {
+                _macChromeRetryTimerAv?.Stop();
+                _macChromeRetryTimerAv = null;
+            }
+        };
+        _macChromeRetryTimerAv = timer;
+        timer.Start();
     }
 
     /// <summary>材质 tint 基色（0xAARRGGBB）= 主题卡片色 × 用户不透明度（系统材质着色 / 独立进程快照共用）。</summary>
@@ -6198,6 +6268,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             if (cts.IsCancellationRequested) return;
             try
             {
+                if (!OperatingSystem.IsWindows()) return;   // macOS 的圆角由内容容器 layer 裁剪，无需重建窗口
                 if (!_settings.EnableFloatingSchedule) return;
                 int m = ResolveMaterialAv();
                 if (!FloatScheduleMaterialApplier.SupportsSystemBackdrop(m)) return;   // 只有云母/亚克力使用系统合成背板

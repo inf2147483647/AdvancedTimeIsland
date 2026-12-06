@@ -218,7 +218,15 @@ public sealed class FloatScheduleGlassBackdrop
     /// 采样期间持续把悬浮窗排除出捕获，停止采样 400ms 后自动恢复。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
+        => CaptureAndRefract(hwnd, w, h, cornerPx, out _);
+
+    /// <param name="idle">
+    /// 返回 false 时进一步区分「桌面真的静止」：DDA 没有新合成帧属于正常空闲（保持上一帧即可），
+    /// 不是采样失败——调用方不能据此报错或触发参数重同步，否则日志会被"失败"刷屏。
+    /// </param>
+    public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx, out bool idle)
     {
+        idle = false;
         // 【以窗口矩形的真实尺寸为准】缓存尺寸可能滞后于 SizeToContent 的尺寸变化（隐藏期间内容变了）。
         //   这里绝不"尺寸不一致就拒帧"——那样会形成永久死循环（拒帧 → 不提交 → 采样参数永不更新 →
         //   永远抓不到帧，表现为恢复显示后玻璃整块丢折射）。宽高不一致最多让位图被轻微拉伸，肉眼不可见。
@@ -288,7 +296,11 @@ public sealed class FloatScheduleGlassBackdrop
         //   锁屏 / 会话被占用 / 远程会话时 DDA 不可用 → 自动回退 GDI，并每 2 秒重试。
         //   桌面静止（DDA 无新帧）或抓帧失败时直接保持上一帧：光晕/粒子已是独立渲染层，
         //   不再需要"复用旧背景重算一遍"来推进它们的动画。
-        if (!CaptureWithPreferredBackend(ox - padL, oy - padT, capW, capH, out _)) return false;
+        if (!CaptureWithPreferredBackend(ox - padL, oy - padT, capW, capH, out bool noNewFrame))
+        {
+            idle = noNewFrame;   // 桌面静止：正常的空闲帧，不是失败
+            return false;
+        }
 
         // 【黑帧处置】把"卡片矩形内"与"外扩区"分别统计：
         //   ① 两者都黑 = 背景本来就是黑的（黑壁纸 / 全屏黑视频 / 深色虚拟机桌面）。这是**合法结果**，

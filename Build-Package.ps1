@@ -508,8 +508,9 @@ function New-IsoImage {
         return $false
     }
 
-    # 目标镜像就在 SourceDir 里：先删掉旧文件，否则它会被自己打进镜像。
-    if (Test-Path -LiteralPath $IsoPath) { Remove-Item -LiteralPath $IsoPath -Force }
+    # 镜像先生成到临时目录：目标文件就在 SourceDir 里，被占用时删不掉，而且旧镜像会被 AddTree 一起收进来。
+    $isoName = [System.IO.Path]::GetFileName($IsoPath)
+    $tempIso = Join-Path ([System.IO.Path]::GetTempPath()) ("atit-iso-" + [Guid]::NewGuid().ToString("N") + ".iso")
 
     try {
         # ImageStream 是"无类型 COM 对象"，PowerShell 不能直接调 IStream.Read：
@@ -571,19 +572,33 @@ public static class AtitIso
             $fsi.VolumeName = $VolumeName
             # includeBaseDirectory = false → 源目录内容直接落在 ISO 根下
             $fsi.Root.AddTree((Resolve-Path -LiteralPath $SourceDir).Path, $false)
+            # 目录里可能残留历史镜像（被占用删不掉 / 上一轮带时间戳的），逐个从镜像里剔除，避免"镜像里套着旧镜像"
+            Get-ChildItem -LiteralPath $SourceDir -Filter *.iso -File -ErrorAction SilentlyContinue |
+                ForEach-Object { try { $fsi.Root.Remove($_.Name) } catch { } }
             $result = $fsi.CreateResultImage()
-            $bytes = [AtitIso]::CopyToFile($result.ImageStream, $IsoPath)
+            $bytes = [AtitIso]::CopyToFile($result.ImageStream, $tempIso)
         }
         finally {
             if ($null -ne $fsi) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($fsi) | Out-Null }
         }
 
         $sizeMB = [math]::Round($bytes / 1MB, 2)
-        Write-Host "`nISO image: $IsoPath ($sizeMB MB)"
+        # 覆盖到发布目录：目标可能正被资源管理器预览 / 搜索索引 / 杀软占用 → 改用带时间戳的名字，绝不失败
+        try {
+            if (Test-Path -LiteralPath $IsoPath) { Remove-Item -LiteralPath $IsoPath -Force }
+            Move-Item -LiteralPath $tempIso -Destination $IsoPath -Force
+            Write-Host "`nISO image: $IsoPath ($sizeMB MB)"
+        }
+        catch {
+            $alt = Join-Path (Split-Path -Parent $IsoPath) ("AdvancedTimeIsland-plugins-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".iso")
+            Move-Item -LiteralPath $tempIso -Destination $alt -Force
+            Write-Host "`nWARNING: target ISO is locked, wrote instead: $alt ($sizeMB MB)"
+        }
         return $true
     }
     catch {
         # ISO 只是附带交付物：IMAPI2FS 不可用（精简系统 / 服务被禁用）不应让打包失败
+        if (Test-Path -LiteralPath $tempIso) { Remove-Item -LiteralPath $tempIso -Force -ErrorAction SilentlyContinue }
         Write-Host "WARNING: ISO image skipped - $($_.Exception.Message)"
         return $false
     }

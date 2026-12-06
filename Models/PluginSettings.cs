@@ -1123,8 +1123,28 @@ public class PluginSettings : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 保护宿主窗口（默认 false）：对 ClassIsland 主窗口套用同一套"防隐藏"检测与恢复
-    /// （可见性被外部置隐藏 / DWM 遮蔽 / 移出屏幕），但不恢复用户主动最小化，也不拦截关闭。
+    /// 对抗拦截（默认 false）：外部管理软件（如希沃管家）会同时尝试"发关闭信号"与"关不掉就软隐藏"，
+    /// 只开其中一项挡不住，因此界面上合并成一个开关——开启时同时打开
+    /// <see cref="FloatingScheduleIgnoreExternalClose"/> 与 <see cref="FloatingScheduleAntiHide"/>。
+    /// 存储仍分别写这两个字段（旧配置无需迁移，直接按"两者都开"判定为已开启）。
+    /// </summary>
+    public bool FloatingScheduleAntiIntercept
+    {
+        get => FloatingScheduleIgnoreExternalClose && FloatingScheduleAntiHide;
+        set
+        {
+            if (FloatingScheduleAntiIntercept == value) return;
+            FloatingScheduleIgnoreExternalClose = value;
+            FloatingScheduleAntiHide = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// 保护宿主窗口（默认 false）：对 ClassIsland 主窗口套用"防隐藏"检测与恢复
+    /// （可见性被外部置隐藏 / DWM 遮蔽 / 移出屏幕），并丢弃外部程序直接发往主窗口的 WM_CLOSE。
+    /// 用户点右上角关闭按钮 / Alt+F4（SC_CLOSE）与宿主自身退出（菜单 / 托盘 / 更新重启）均正常生效。
+    /// 不恢复用户主动最小化。
     /// </summary>
     public bool FloatingScheduleProtectHostWindow
     {

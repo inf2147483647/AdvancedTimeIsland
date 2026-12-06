@@ -11,6 +11,8 @@
 //               库不可用时退回系统原生背板（Win11 DWM Desktop Acrylic / Win10 窗口级亚克力），卡片零自绘层
 //   3 液态玻璃：Apple 取向"透镜折射而非模糊"——背景保持清晰 + 极低 tint + 强 1px 镜面 rim
 //               + 顶部镜面高光带 + 边缘透镜内发光 + 暖冷错位色散（真实窗口刻意不做系统模糊）
+//               系统提供官方玻璃材质 API 时整条自绘管线让位：macOS 26+ 用 Apple Liquid Glass
+//               （NSGlassEffectView）、鸿蒙 API 26+ 用官方「沉浸光感」系统材质（uiMaterial.ImmersiveMaterial）。
 using System;
 using System.Runtime.InteropServices;
 using Avalonia;
@@ -78,17 +80,24 @@ public static class FloatScheduleMaterialApplier
     /// osBackdrop=false 表示不透明宿主（编辑器预览）——系统材质采不到背后画面，改走自绘玻璃图层。
     /// 液态玻璃无论何种宿主都走自绘"折射"管线（真实窗口刻意不启用系统模糊，Apple 取向）。
     /// backdropLayer 为调用方（编辑器）提供的"背景透卡"控件（承载被模糊的示例背景），仅 osBackdrop=false 时使用。
-    /// osGlass=true 表示 macOS 26+ 可直接用 Apple 官方 Liquid Glass（NSGlassEffectView）绘制液态玻璃：
-    ///   此时材质 3 由系统合成器接管（0 帧、自带镜面高光/折射），卡片侧不叠任何自绘层；
-    ///   系统不提供该 API 时（Windows / macOS < 26）一律走原本的自绘折射管线。
+    /// osGlass=true 表示系统提供官方玻璃材质 API，材质 3 交给系统合成器绘制（0 帧、自带镜面高光/折射），
+    ///   卡片侧不叠任何自绘层：
+    ///   macOS 26+ → Apple Liquid Glass（NSGlassEffectView，见 FloatScheduleMacGlassHost）；
+    ///   鸿蒙 API 26+ → 官方「沉浸光感」系统材质（uiMaterial.ImmersiveMaterial，见 FloatScheduleHarmonyGlassHost）。
+    ///   系统不提供该 API 时（Windows / macOS < 26 / 无桥接的鸿蒙）一律走原本的自绘折射管线。
     /// </summary>
     public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false, string? videoPath = null)
     {
         var cr = new CornerRadius(Math.Max(0, corner));
         var tint = FloatScheduleRenderer.FromArgb(tintArgb);
         card.CornerRadius = cr;
-        // 非液态玻璃：确保窗口里没有残留的系统玻璃视图（macOS 26+ 切换材质时还原 contentView）
-        if (material != 3) FloatScheduleMacGlassHost.Detach();
+        // 非液态玻璃：确保窗口里没有残留的系统玻璃视图 / 系统材质
+        // （macOS 26+ 切换材质时还原 contentView；鸿蒙切走时移除沉浸光感材质）
+        if (material != 3)
+        {
+            FloatScheduleMacGlassHost.Detach();
+            FloatScheduleHarmonyGlassHost.Detach();
+        }
         // 非视频材质：释放该卡片的视频解码资源（停止解码线程、关闭文件）
         if (material != 6) FloatScheduleVideoMaterial.Detach(card);
         // 材质层必须铺满整卡（含原 Padding 区域），否则 card.Background=null 时会出现「1px 描边 + 透明空隙 + 内容」的空心框。
@@ -138,9 +147,11 @@ public static class FloatScheduleMaterialApplier
                           ?? BuildOsNativeBackdrop(inner))   // Win11 DWM 桌面亚克力 / Win10 窗口级亚克力
                     : BuildAcrylic(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 2, intensity));
                 break;
-            case 3: // 液态玻璃（macOS 26+ 走 Apple 官方 NSGlassEffectView；其余平台自绘折射/近似）
+            case 3: // 液态玻璃（macOS 26+ → Apple NSGlassEffectView；鸿蒙 API 26+ → 官方沉浸光感；其余平台自绘折射/近似）
                 card.Background = Brushes.Transparent;
-                card.Child = osGlass && FloatScheduleMacGlassHost.TryAttach(card, corner, tintArgb, intensity)
+                card.Child = osGlass
+                             && (FloatScheduleMacGlassHost.TryAttach(card, corner, tintArgb, intensity)
+                                 || FloatScheduleHarmonyGlassHost.TryAttach(card, corner, tintArgb, intensity, IsDarkColor(tint)))
                     ? inner   // 系统合成器绘制玻璃：卡片零自绘层（不留描边/高光，避免与官方材质叠加）
                     : BuildLiquidGlass(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 3, intensity), backdropIsRefracted);
                 break;
@@ -488,6 +499,9 @@ public static class FloatScheduleMaterialApplier
     // ===== 图层工具 =====
 
     static Color WithAlpha(Color c, double a) => Color.FromArgb((byte)Math.Round(Math.Clamp(a, 0, 1) * 255), c.R, c.G, c.B);
+
+    // 卡片底色是否为深色（供系统材质做深浅色自适应，如鸿蒙 colorInvert）
+    static bool IsDarkColor(Color c) => (c.R * 0.299 + c.G * 0.587 + c.B * 0.114) / 255.0 < 0.5;
     static SolidColorBrush Solid(byte a, byte r, byte g, byte b) => new(Color.FromArgb(a, r, g, b));
     static SolidColorBrush Solid(Color c) => new(c);
 
