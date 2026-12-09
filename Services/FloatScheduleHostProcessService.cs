@@ -1037,10 +1037,16 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
         if (selfUpdate)
             _logger.LogInformation("FloatSchedule 旧子进程已自检到插件更新，立即用新构建重启");
 
+        // 【桌面图标层】explorer 退出/重启会连带销毁挂在桌面宿主下的子窗口 → 子进程以专用码退出。
+        //   同属"计划内重启"：无需退避，立刻拉新子进程（桌面已回来就重新挂接，没回来则先按置底回退显示）。
+        bool desktopHostLost = code == FloatScheduleIpc.ExitCodeDesktopHostLost;
+        if (desktopHostLost)
+            _logger.LogInformation("FloatSchedule 悬浮窗随桌面(explorer)销毁，立即重启并重新挂接桌面图标层");
+
         // 意外退出 → 经闸门限频自动重启（3 次/30s，超限 Failed 回退进程内）
         _ = Task.Run(async () =>
         {
-            if (!selfUpdate) await Task.Delay(1000).ConfigureAwait(false);
+            if (!selfUpdate && !desktopHostLost) await Task.Delay(1000).ConfigureAwait(false);
             if (_stopRequested || !ShouldUseIndependent()) return;
             await _lifecycleGate.WaitAsync().ConfigureAwait(false);
             try

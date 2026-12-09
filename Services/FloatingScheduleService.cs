@@ -123,6 +123,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
+    // 桌面图标层看门狗：宿主（explorer）销毁会连带销毁本进程的子窗口，用它判断窗口是否还活着
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
 
     // Per-Monitor V2 DPI 兜底（长期有益，保留）
     [DllImport("user32.dll")]
@@ -449,6 +452,14 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private bool _bottomContentionYieldedAv;
     // 【置底竞争防护】统计窗口期内的机会式置底时间戳，用于判定是否存在置底竞争。
     private readonly Queue<long> _opportunisticPushTicksAv = new();
+    // 【桌面图标层】SetParent 挂接失败/成功各只记一次日志（周期刷新会高频调用，避免刷屏）
+    private bool _desktopLayerAttachFailedLoggedAv;
+    private bool _desktopLayerAttachedLoggedAv;
+    // 【桌面图标层】挂接重试限频：EnumWindows 不便宜，周期刷新最多 2 次/秒
+    private long _lastDesktopAttachAttemptTickAv = -10_000;
+    // 【桌面图标层】explorer 看门狗：宿主销毁会连带销毁子窗口 → 500ms 轮询窗口存活并重建
+    private DispatcherTimer? _desktopHostWatchdogAv;
+    private bool _desktopRebuildLoggedAv;
 
     // ========== 随机窗口名（FloatingScheduleRandomTitle，参考 ClassIslandHide）==========
     //   开启：窗口标题改为随机字符串（防学校弹窗拦截工具按标题识别拦截）；
@@ -1032,6 +1043,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         StopRenderKeepAliveAv();   // 停止渲染帧保温（窗口即将销毁）
         try { _edgeEvalCtsAv?.Cancel(); } catch { }
         try { _backdropCornerRebuildCtsAv?.Cancel(); } catch { }
+        // 【桌面图标层】停 explorer 看门狗（窗口即将销毁，避免重建循环）
+        try { _desktopHostWatchdogAv?.Stop(); } catch { }
+        _desktopHostWatchdogAv = null;
         // 【h4】悬浮窗层级重设频率 Detach：先解 Win32 子类（hwnd 仍有效）+ 停 Timer + 退订宿主事件，防止宿主 singleton 强引用泄漏
         DetachTopmostRefreshAv();
         // 【修复：调试时间不立刻刷新 - 退订宿主 Settings PropertyChanged 防止内存泄漏】
@@ -1881,12 +1895,67 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //  拖拽结束（EndDragAv）会先置 false 再调用本方法恢复 z-order，故拖动暂停重设安全无副作用。
             if (_suppressTopmostRefreshAv) return;
             var layer = _settings.FloatingScheduleWindowLayer;
+            EnsureDesktopHostWatchdogAv(layer);
 #if WINDOWS
             try
             {
                 var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
                 if (hwnd != IntPtr.Zero)
                 {
+                    if (layer is FloatingScheduleWindowLayer.Desktop or FloatingScheduleWindowLayer.Wallpaper)
+                    {
+                        // 【桌面系层级】图标层（2）/ 壁纸层（3）：SetParent 到 explorer 的桌面窗口。
+                        //  这里必须整体跳过下面的 z-order 探针：GW_HWNDFIRST / GW_HWNDNEXT 在子窗口上
+                        //  只描述"同级兄弟"的次序，探针会恒定误判"被抬起"→ 周期 SetWindowPos → 高频闪烁。
+                        try { ApplyExStylesAv(); } catch { }
+                        // 从置顶切过来时必须撤掉 Topmost（WS_EX_TOPMOST 残留在子窗口上会破坏同级 z 序）
+                        try { _window.Topmost = false; } catch { }
+                        bool wallpaperLevel = layer == FloatingScheduleWindowLayer.Wallpaper;
+                        // 已挂接到**本层级对应的宿主**：z 序由 explorer 维护，周期刷新什么都不用做。
+                        //  两层共用同一套"父窗口"机制，必须按宿主区分，否则 图标层 ↔ 壁纸层 互切会被误判为"已挂接"。
+                        if (FloatScheduleDesktopHost.IsAttachedToLevel(hwnd, wallpaperLevel))
+                        {
+                            if (!opportunistic) FloatScheduleDesktopHost.ClampIntoHost(hwnd);
+                            return;
+                        }
+                        // 未挂接：刚切到本层级，或 explorer 正在重启（宿主窗口尚未重建）。
+                        //  限频重试挂接（EnumWindows 不便宜）；重试期间**临时回退到置底**，
+                        //  保证窗口始终可见、不遮挡应用；宿主回来后重试成功即自动收回（见下方日志）。
+                        bool retryAllowed = !opportunistic || AllowDesktopAttachRetryAv();
+                        string failure = "";
+                        bool attached = retryAllowed && (wallpaperLevel
+                            ? FloatScheduleDesktopHost.TryAttachWallpaperLevel(hwnd, out failure)
+                            : FloatScheduleDesktopHost.TryAttach(hwnd, out failure));
+                        if (attached)
+                        {
+                            _desktopLayerAttachFailedLoggedAv = false;
+                            _desktopRebuildLoggedAv = false;
+                            if (!_desktopLayerAttachedLoggedAv)
+                            {
+                                _desktopLayerAttachedLoggedAv = true;
+                                _logger.LogInformation(wallpaperLevel
+                                    ? "悬浮窗已嵌入壁纸层（比桌面更靠底，会盖住壁纸）"
+                                    : "悬浮窗已嵌入桌面图标层（与桌面图标同层，不再遮挡应用窗口）");
+                            }
+                            if (!opportunistic) FloatScheduleDesktopHost.ClampIntoHost(hwnd);
+                            return;
+                        }
+                        if (retryAllowed && !_desktopLayerAttachFailedLoggedAv)
+                        {
+                            _desktopLayerAttachFailedLoggedAv = true;
+                            _logger.LogWarning("悬浮窗{0}暂不可用（{1}），先按置底显示，桌面恢复后自动收回",
+                                wallpaperLevel ? "壁纸层" : "桌面图标层", failure);
+                        }
+                        // 挂到了"另一个"桌面系层级（图标层 ↔ 壁纸层互切失败）：必须先摘下来再置底，
+                        //  否则窗口仍是 explorer 的子窗口，"置底"无效、且会一直贴在错误的那一层。
+                        if (FloatScheduleDesktopHost.IsAttached(hwnd)) FloatScheduleDesktopHost.Detach(hwnd);
+                        ApplyBottomLayerAv(hwnd, opportunistic);
+                        return;
+                    }
+                    // 离开桌面层：先摘掉父窗口。子窗口的 SetWindowPos 坐标是"父客户区相对坐标"，
+                    // 不摘除就直接按屏幕坐标置顶/置底会整体偏移（宿主客户区原点恰好为 0 时才碰巧正常）。
+                    try { FloatScheduleDesktopHost.Detach(hwnd); } catch { }
+                    _desktopLayerAttachedLoggedAv = false;
                     if (layer == FloatingScheduleWindowLayer.Topmost)
                     {
                         // 置顶：清除 WS_EX_NOACTIVATE（允许交互激活）——扩展样式统一收敛，
@@ -1906,23 +1975,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     }
                     else
                     {
-                        // 【★ 彻底置底】
-                        //  1) 扩展样式统一收敛：置底时置 WS_EX_NOACTIVATE（点击/拖拽不激活 → 永不被 Windows
-                        //     提升 z-order；激活提升是置底失效主因），同时校验其他样式位未被覆盖。
-                        //  2) 完整 SWP 标志（对齐 ClassIsland Bottommost）：SWP_NOSENDCHANGING/SWP_NOOWNERZORDER/
-                        //     SWP_NOREPOSITION 防止递归 WM_WINDOWPOSCHANGING 与 owner 窗口被连带重排。
-                        try { ApplyExStylesAv(); } catch { }
-                        // 【修复闪烁·真实 Z 序探测】已确认在底层 → 跳过 SetWindowPos（同上）。
-                        //  不能用 GetWindow(GW_HWNDLAST)==hwnd：链底是桌面 Shell（Progman/WorkerW），
-                        //  正确置底时本窗永远不等于链底 → 恒定误判"被抬起" → 每 50ms/1ms 重设一次 z-order
-                        //  → DWM 反复重合成 → 高频闪烁。改为向下扫描本窗之下是否存在"其它进程的普通可见窗口"。
-                        // 【修复闪烁·置底竞争】机会式（定时器）置底还要过竞争防护闸门：
-                        //  存在另一个置底窗口时二者会互相判定"被抬起"并交替压底，必须限频/让出。
-                        bool needBottomAv = IsRaisedAboveForeignWindowAv(hwnd);
-                        if (needBottomAv && (!opportunistic || AllowOpportunisticBottomPushAv()))
-                            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                                SWP_NOSENDCHANGING_AV | SWP_NOOWNERZORDER_AV | SWP_NOREPOSITION_AV);
+                        ApplyBottomLayerAv(hwnd, opportunistic);
                     }
                     return;
                 }
@@ -1939,6 +1992,96 @@ public class FloatingScheduleService : IHostedService, IDisposable
     }
 
 #if WINDOWS
+    /// <summary>
+    /// 【★ 彻底置底】把窗口压到所有普通窗口之下（对齐 ClassIsland Bottommost）。
+    /// 桌面图标层挂接不可用时也复用它做"临时回退"，保证悬浮窗始终可见、不遮挡应用。
+    /// </summary>
+    private void ApplyBottomLayerAv(IntPtr hwnd, bool opportunistic)
+    {
+        //  1) 扩展样式统一收敛：置底时置 WS_EX_NOACTIVATE（点击/拖拽不激活 → 永不被 Windows
+        //     提升 z-order；激活提升是置底失效主因），同时校验其他样式位未被覆盖。
+        //  2) 完整 SWP 标志（对齐 ClassIsland Bottommost）：SWP_NOSENDCHANGING/SWP_NOOWNERZORDER/
+        //     SWP_NOREPOSITION 防止递归 WM_WINDOWPOSCHANGING 与 owner 窗口被连带重排。
+        try { ApplyExStylesAv(); } catch { }
+        // 【修复闪烁·真实 Z 序探测】已确认在底层 → 跳过 SetWindowPos（同上）。
+        //  不能用 GetWindow(GW_HWNDLAST)==hwnd：链底是桌面 Shell（Progman/WorkerW），
+        //  正确置底时本窗永远不等于链底 → 恒定误判"被抬起" → 每 50ms/1ms 重设一次 z-order
+        //  → DWM 反复重合成 → 高频闪烁。改为向下扫描本窗之下是否存在"其它进程的普通可见窗口"。
+        // 【修复闪烁·置底竞争】机会式（定时器）置底还要过竞争防护闸门：
+        //  存在另一个置底窗口时二者会互相判定"被抬起"并交替压底，必须限频/让出。
+        bool needBottomAv = IsRaisedAboveForeignWindowAv(hwnd);
+        if (needBottomAv && (!opportunistic || AllowOpportunisticBottomPushAv()))
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                SWP_NOSENDCHANGING_AV | SWP_NOOWNERZORDER_AV | SWP_NOREPOSITION_AV);
+    }
+
+    /// <summary>桌面图标层挂接重试限频（500ms 一次），避免周期刷新反复 EnumWindows。</summary>
+    private bool AllowDesktopAttachRetryAv()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastDesktopAttachAttemptTickAv < 500) return false;
+        _lastDesktopAttachAttemptTickAv = now;
+        return true;
+    }
+
+    /// <summary>按当前层级启停 explorer 看门狗（仅桌面图标层需要，其他层级立即停掉）。</summary>
+    private void EnsureDesktopHostWatchdogAv(FloatingScheduleWindowLayer layer)
+    {
+        bool need = (layer is FloatingScheduleWindowLayer.Desktop or FloatingScheduleWindowLayer.Wallpaper) && !IndependentRequested;
+        if (need)
+        {
+            if (_desktopHostWatchdogAv != null) return;
+            var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(500) };
+            timer.Tick += (_, _) => OnDesktopHostWatchdogTickAv();
+            _desktopHostWatchdogAv = timer;
+            timer.Start();
+        }
+        else if (_desktopHostWatchdogAv != null)
+        {
+            try { _desktopHostWatchdogAv.Stop(); } catch { }
+            _desktopHostWatchdogAv = null;
+        }
+    }
+
+    /// <summary>
+    /// 【桌面图标层】explorer 看门狗（500ms）：桌面宿主销毁会**连带销毁**挂在它下面的子窗口，
+    /// 因此必须轮询窗口存活——一旦发现窗口没了就立刻重建；重建后若 explorer 仍未回来，
+    /// <see cref="ApplyWindowLayer()"/> 会先按置底回退，宿主回来后自动收回桌面层。
+    /// 独立进程模式下窗口在子进程里，由子进程自行退出交插件重启，这里不介入。
+    /// </summary>
+    private void OnDesktopHostWatchdogTickAv()
+    {
+        try
+        {
+            if (_settings == null || _window == null) return;
+            if (_settings.FloatingScheduleWindowLayer is not (FloatingScheduleWindowLayer.Desktop or FloatingScheduleWindowLayer.Wallpaper)) return;
+            if (IndependentRequested) return;
+
+            var hwnd = IntPtr.Zero;
+            try { hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero; } catch { hwnd = IntPtr.Zero; }
+            if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+            {
+                // 窗口还活着：未挂接说明宿主尚未重建（或刚切过来）→ 触发一次限频重试
+                if (!FloatScheduleDesktopHost.IsAttachedToLevel(hwnd,
+                        _settings.FloatingScheduleWindowLayer == FloatingScheduleWindowLayer.Wallpaper))
+                    ApplyWindowLayer();
+                return;
+            }
+            // 窗口已被连带销毁（explorer 退出/重启）
+            if (!_desktopRebuildLoggedAv)
+            {
+                _desktopRebuildLoggedAv = true;
+                _logger.LogInformation("桌面（explorer）已退出，悬浮窗被连带销毁：先按置底回退显示，桌面恢复后自动收回桌面层");
+            }
+            try { CloseInProcessWindowAv(); } catch { }
+            _window = null;   // 兜底：窗口已被系统销毁，引用必须丢弃，否则 EnsureWindow 的 _window!=null 守卫不会再建窗
+            RestoreInProcessWindowAv();
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "OnDesktopHostWatchdogTickAv 异常（忽略）"); }
+    }
+
+
     /// <summary>
     /// 机会式置底的竞争防护闸门：仅在低频兜底刷新（周期定时器）路径上使用。
     /// ① 最小间隔限制抢占频率；② 统计窗口期内抢占次数，超阈值即认定"多个置底窗口在互相抢占"，
@@ -2209,6 +2352,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
         // 已有拖拽进行中（另一指针正在拖）→ 忽略多指/多设备的第二触点，避免争抢位置。
         if (_dragActiveAv) return;
+        DisarmDragCaptureGraceAv();
 
         try
         {
@@ -2297,6 +2441,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (!_dragActiveAv || _window == null) return;
         if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
+        // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
+        DisarmDragCaptureGraceAv();
+        EnsureDragCaptureAv(e.Pointer);
 
         try
         {
@@ -2445,13 +2592,42 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _dragThrottleMsAv = FloatScheduleDisplayRefresh.GetDragThrottleMs(hwnd);
     }
 
-    // 【统一拖拽】指针失去捕获（如系统弹窗抢走）→ 立即收尾，防止状态残留。
+    // 【统一拖拽】指针失去捕获 → **不立即收尾**，进入短宽限期（见 ArmDragCaptureGraceAv）。
+    //  【为什么】桌面图标层下窗口是 explorer 桌面的子窗口：触摸/笔按下时系统会把激活交给桌面根窗口，
+    //   Avalonia 可能随即判定"窗口失活"→主动释放指针捕获（PointerCaptureLost），若这时直接 EndDragAv，
+    //   表现为"手指还在按着、窗口却不跟手"。改为：宽限期内一旦再来 PointerMoved 就重新捕获并继续拖，
+    //   真松手 / 宽限期耗尽才收尾，既不会中断触摸拖动，也不会留下卡死的拖拽状态。
     private void ContainerBorder_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
         if (!_dragActiveAv) return;
         if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
-        EndDragAv();
+        ArmDragCaptureGraceAv();
     }
+
+    /// <summary>拖拽捕获宽限期（400ms）：期间重新收到移动事件即视为"拖动仍在继续"。</summary>
+    private void ArmDragCaptureGraceAv()
+    {
+        _dragCaptureGraceTimerAv ??= new DispatcherTimer(TimeSpan.FromMilliseconds(400), DispatcherPriority.Background,
+            (_, _) => EndDragAv());
+        _dragCaptureGraceTimerAv.Stop();
+        _dragCaptureGraceTimerAv.Start();
+    }
+
+    private void DisarmDragCaptureGraceAv() => _dragCaptureGraceTimerAv?.Stop();
+
+    /// <summary>拖拽中若捕获已丢失则补一次捕获（幂等；触摸/笔在子窗口下可能拿不到系统捕获，失败忽略）。</summary>
+    private void EnsureDragCaptureAv(IPointer? pointer)
+    {
+        if (pointer == null || _containerBorder == null) return;
+        try
+        {
+            if (ReferenceEquals(pointer.Captured, _containerBorder)) return;
+            pointer.Capture(_containerBorder);
+        }
+        catch { }
+    }
+
+    private DispatcherTimer? _dragCaptureGraceTimerAv;
 
     // 【统一拖拽】收尾：释放标记 + 恢复 SizeToContent + 补 z-order + 保存位置 + 贴边评估。
     //   幂等：_dragActiveAv=false 时直接返回（Released 与 CaptureLost 可能先后触发）。
@@ -2459,6 +2635,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (!_dragActiveAv) return;
         _dragActiveAv = false;
+        DisarmDragCaptureGraceAv();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefreshAv = false;   // 【修复：拖动闪烁】恢复 z-order 刷新（紧随其后的 ApplyWindowLayer 会重设一次）
         try { _dragPointerAv?.Capture(null); } catch { }
         _dragPointerAv = null;
@@ -2936,6 +3113,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
                         break;
                     case FloatScheduleTrayCommand.SetLayerBottom:
                         _settings.FloatingScheduleWindowLayer = FloatingScheduleWindowLayer.Bottom;
+                        break;
+                    case FloatScheduleTrayCommand.SetLayerDesktop:
+                        _settings.FloatingScheduleWindowLayer = FloatingScheduleWindowLayer.Desktop;
+                        break;
+                    case FloatScheduleTrayCommand.SetLayerWallpaper:
+                        _settings.FloatingScheduleWindowLayer = FloatingScheduleWindowLayer.Wallpaper;
                         break;
                     case FloatScheduleTrayCommand.ResetWindow:
                         ResetWindowPositionToDefault();

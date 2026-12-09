@@ -1,7 +1,7 @@
 // 悬浮窗行为设置快照（独立进程模式）：插件进程按设置变更实时序列化推送，
 // 子进程据此驱动本地窗口行为（层级/穿透/淡化/贴边/防截图/随机标题/位置）。
 // 枚举以 int 传输避免跨程序集类型依赖：
-//   Layer: 0=置底 1=置顶（FloatingScheduleWindowLayer）
+//   Layer: 0=置底 1=置顶 2=桌面图标层 3=壁纸层（FloatingScheduleWindowLayer）
 //   TopmostRefreshMode: 0=Z序变化 1=前台变化(子进程退化为0) 2=50ms 3=1ms 4=2s（FloatingTopmostRefreshMode）
 namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 

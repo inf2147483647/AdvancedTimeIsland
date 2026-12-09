@@ -22,7 +22,17 @@ public enum FloatingScheduleWindowLayer
     /// <summary>
     /// 置顶（不推荐）
     /// </summary>
-    Topmost = 1
+    Topmost = 1,
+    /// <summary>
+    /// 桌面图标层：把窗口挂到桌面图标宿主（Progman / WorkerW）下，与桌面图标同层。
+    /// 不遮挡任何应用窗口，也不会被 Win+D 隐藏（实现见 FloatScheduleDesktopHost）。
+    /// </summary>
+    Desktop = 2,
+    /// <summary>
+    /// 壁纸层：比桌面图标层更靠底，挂到图标宿主之后那个 WorkerW（会盖住壁纸）。
+    /// 需要先向 Progman 发 0x052C 让系统把壁纸与图标拆开（Wallpaper Engine / Lively 同款做法）。
+    /// </summary>
+    Wallpaper = 3
 }
 
 /// <summary>
@@ -660,7 +670,7 @@ public class PluginSettings : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 悬浮时间表窗口层级（置底/置顶）
+    /// 悬浮时间表窗口层级（置底 / 置顶 / 桌面图标层）
     /// </summary>
     public FloatingScheduleWindowLayer FloatingScheduleWindowLayer
     {

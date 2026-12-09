@@ -21,18 +21,21 @@ using System.Threading;
 namespace AdvancedTimeIsland.FloatScheduleChild;
 
 /// <summary>托盘菜单动作集合（由子进程窗口提供实现）。
-/// 菜单打开时会被查询 <see cref="IsTopmost"/> / <see cref="IsHidden"/> 以绘制勾选态与"隐藏/显示"文案。</summary>
+/// 菜单打开时会被查询 <see cref="Layer"/> / <see cref="IsHidden"/> 以绘制勾选态与"隐藏/显示"文案。</summary>
 internal sealed class FloatScheduleTrayActions
 {
     public Action? OpenSettings { get; init; }
     public Action? OpenAdvancedSettings { get; init; }
     public Action? SetLayerTopmost { get; init; }
     public Action? SetLayerBottom { get; init; }
+    public Action? SetLayerDesktop { get; init; }
+    public Action? SetLayerWallpaper { get; init; }
     public Action? ToggleHidden { get; init; }
     public Action? ResetWindow { get; init; }
     public Action? Restart { get; init; }
     public Action? ExitToBuiltIn { get; init; }
-    public Func<bool>? IsTopmost { get; init; }
+    /// <summary>当前层级：0=置底 1=置顶 2=桌面图标层 3=壁纸层。</summary>
+    public Func<int>? Layer { get; init; }
     public Func<bool>? IsHidden { get; init; }
 }
 
@@ -41,6 +44,7 @@ internal static class FloatScheduleTrayIcon
     private const int WM_APP = 0x8000;
     private const int WM_TRAYICON = WM_APP + 1;
     private const int WM_DESTROY = 0x0002;
+    private const int WM_TIMER = 0x0113;
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_CONTEXTMENU = 0x007B;
 
@@ -49,6 +53,17 @@ internal static class FloatScheduleTrayIcon
     private const int NIF_MESSAGE = 0x00000001;
     private const int NIF_ICON = 0x00000002;
     private const int NIF_TIP = 0x00000004;
+
+    // 托盘图标自愈：explorer 重启会重建任务栏并**清空所有托盘图标**，应用必须收到
+    //   RegisterWindowMessage("TaskbarCreated") 广播后重新 Shell_NotifyIcon(NIM_ADD)，
+    //   否则图标就此永久消失（本 bug 的根因）。另外子进程可能恰好在"explorer 还没起来"的
+    //   空窗期启动，此时 NIM_ADD 会假成功/失败，故再加一个低频定时器兜底重试。
+    private const uint TrayRetryTimerId = 1;
+    private const uint TrayRetryIntervalMs = 3000;
+    private static int _taskbarCreatedMsg;
+    private static NOTIFYICONDATA _data;
+    private static bool _hasData;
+    private static bool _iconAdded;
 
     private const int MF_STRING = 0x00000000;
     private const int MF_POPUP = 0x00000010;
@@ -62,6 +77,8 @@ internal static class FloatScheduleTrayIcon
     private const int CmdOpenAdvancedSettings = 2;
     private const int CmdLayerTopmost = 3;
     private const int CmdLayerBottom = 4;
+    private const int CmdLayerDesktop = 9;
+    private const int CmdLayerWallpaper = 10;
     private const int CmdToggleHidden = 5;
     private const int CmdResetWindow = 6;
     private const int CmdRestart = 7;
@@ -91,9 +108,11 @@ internal static class FloatScheduleTrayIcon
 
     private static void ThreadProc()
     {
-        NOTIFYICONDATA data = default;
         try
         {
+            if (_taskbarCreatedMsg == 0)
+                _taskbarCreatedMsg = (int)RegisterWindowMessage("TaskbarCreated");
+
             _wndProcKeepAlive = WndProc;
             var wc = new WNDCLASSEX
             {
@@ -108,7 +127,7 @@ internal static class FloatScheduleTrayIcon
                 IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero) return;
 
-            data = new NOTIFYICONDATA
+            _data = new NOTIFYICONDATA
             {
                 cbSize = Marshal.SizeOf<NOTIFYICONDATA>(),
                 hWnd = hwnd,
@@ -118,7 +137,10 @@ internal static class FloatScheduleTrayIcon
                 hIcon = LoadExeIcon(),
                 szTip = ToolTip,
             };
-            Shell_NotifyIcon(NIM_ADD, ref data);
+            _hasData = true;
+            _iconAdded = Shell_NotifyIcon(NIM_ADD, ref _data);
+            // 兜底重试：子进程可能恰好在 explorer 重启的空窗期启动（任务栏还没建好）→ 定时补加
+            SetTimer(hwnd, (UIntPtr)TrayRetryTimerId, TrayRetryIntervalMs, IntPtr.Zero);
 
             while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
             {
@@ -126,7 +148,8 @@ internal static class FloatScheduleTrayIcon
                 DispatchMessage(ref msg);
             }
 
-            Shell_NotifyIcon(NIM_DELETE, ref data);
+            _hasData = false;
+            Shell_NotifyIcon(NIM_DELETE, ref _data);
         }
         catch
         {
@@ -154,7 +177,23 @@ internal static class FloatScheduleTrayIcon
     {
         try
         {
-            if (msg == WM_TRAYICON)
+            if (_taskbarCreatedMsg != 0 && msg == (uint)_taskbarCreatedMsg)
+            {
+                // explorer 重启：任务栏重建会清空所有托盘图标 → 必须在这里重新 NIM_ADD，
+                //   否则图标就此永久消失（"重启 explorer 后托盘图标消失且不再复活"的根因）。
+                ReAddIcon();
+            }
+            else if (msg == WM_TIMER)
+            {
+                if ((uint)(long)wParam == TrayRetryTimerId)
+                {
+                    // 任务栏窗口不在（explorer 重启中）→ 之前的 NIM_ADD 可能"假成功"，统一标记为未添加；
+                    // 等任务栏回来（Shell_TrayWnd 重新出现）再补加，覆盖"子进程恰好在空窗期启动"的场景。
+                    if (FindWindow("Shell_TrayWnd", null) == IntPtr.Zero) _iconAdded = false;
+                    else if (!_iconAdded) ReAddIcon();
+                }
+            }
+            else if (msg == WM_TRAYICON)
             {
                 // lParam 低 16 位是鼠标事件；同时兼容 WM_RBUTTONUP 与 WM_CONTEXTMENU
                 // （新老 shell 行为不同，两者都处理可保证任何 Windows 版本下右键都能出菜单）
@@ -164,11 +203,19 @@ internal static class FloatScheduleTrayIcon
             }
             else if (msg == WM_DESTROY)
             {
+                try { KillTimer(hWnd, (UIntPtr)TrayRetryTimerId); } catch { }
                 PostQuitMessage(0);
             }
         }
         catch { }
         return DefWindowProc(hWnd, msg, wParam, lParam);
+    }
+
+    /// <summary>重新把图标加回任务栏（幂等）。explorer 重启后任务栏是全新的，必须再 NIM_ADD 一次。</summary>
+    private static void ReAddIcon()
+    {
+        if (!_hasData) return;
+        try { _iconAdded = Shell_NotifyIcon(NIM_ADD, ref _data); } catch { }
     }
 
     private static void ShowContextMenu(IntPtr hWnd)
@@ -181,13 +228,15 @@ internal static class FloatScheduleTrayIcon
             AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenAdvancedSettings, "打开悬浮窗高级设置");
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, string.Empty);
 
-            // 层级子菜单：当前层级打勾（置顶/置底互斥）
+            // 层级子菜单：当前层级打勾（置顶/置底/桌面图标层三选一）
             var layerMenu = CreatePopupMenu();
             if (layerMenu != IntPtr.Zero)
             {
-                bool topmost = _actions.IsTopmost?.Invoke() ?? false;
-                AppendMenu(layerMenu, MF_STRING | (topmost ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerTopmost, "置顶");
-                AppendMenu(layerMenu, MF_STRING | (topmost ? MF_UNCHECKED : MF_CHECKED), (UIntPtr)CmdLayerBottom, "置底");
+                int layer = _actions.Layer?.Invoke() ?? 0;
+                AppendMenu(layerMenu, MF_STRING | (layer == 1 ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerTopmost, "置顶");
+                AppendMenu(layerMenu, MF_STRING | (layer == 0 ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerBottom, "置底");
+                AppendMenu(layerMenu, MF_STRING | (layer == 2 ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerDesktop, "嵌入桌面");
+                AppendMenu(layerMenu, MF_STRING | (layer == 3 ? MF_CHECKED : MF_UNCHECKED), (UIntPtr)CmdLayerWallpaper, "嵌入壁纸");
                 AppendMenu(menu, MF_POPUP | MF_STRING, (UIntPtr)layerMenu.ToInt64(), "层级");
             }
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, string.Empty);
@@ -209,6 +258,8 @@ internal static class FloatScheduleTrayIcon
                 case CmdOpenAdvancedSettings: _actions.OpenAdvancedSettings?.Invoke(); break;
                 case CmdLayerTopmost: _actions.SetLayerTopmost?.Invoke(); break;
                 case CmdLayerBottom: _actions.SetLayerBottom?.Invoke(); break;
+                case CmdLayerDesktop: _actions.SetLayerDesktop?.Invoke(); break;
+                case CmdLayerWallpaper: _actions.SetLayerWallpaper?.Invoke(); break;
                 case CmdToggleHidden: _actions.ToggleHidden?.Invoke(); break;
                 case CmdResetWindow: _actions.ResetWindow?.Invoke(); break;
                 case CmdRestart: _actions.Restart?.Invoke(); break;
@@ -328,4 +379,17 @@ internal static class FloatScheduleTrayIcon
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadIcon(IntPtr hInstance, IntPtr lpIconName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    // 判断任务栏是否在线（explorer 重启期间 Shell_TrayWnd 不存在）
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
 }
