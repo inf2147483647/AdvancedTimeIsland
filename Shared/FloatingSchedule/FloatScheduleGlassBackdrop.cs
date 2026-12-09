@@ -250,6 +250,14 @@ public sealed class FloatScheduleGlassBackdrop
             return false;
         }
 
+        // 【桌面图标层：抓屏路线必然失效，改用壁纸位图折射】
+        //   SetParent 之后本窗口是桌面宿主的**子窗口**，而 SetWindowDisplayAffinity 只对顶层窗口有效
+        //   → 排除捕获恒失败 → 下面每帧都会被拒（表现为玻璃冻结/空白）。该层级因此改以桌面壁纸
+        //   作为折射源：不抓屏、不需要排除，代价是折射内容不随下方窗口变化（该层级固有取舍）。
+        //   判定以"此刻是否真的挂在桌面宿主下"为准：explorer 重启期间回退置底，会自动回到抓屏路线。
+        if (FloatScheduleDesktopHost.IsAttached(hwnd))
+            return CaptureAndRefractWallpaper(ox, oy, w, h, cornerPx, out idle);
+
         // GDI 抓屏前确保自身已排除出捕获：BitBlt 抓到的就是"自己正下方的合成画面"。
         // 【必须在耗时的抓帧之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
         // 远程会话同样排除：不排除会把自己（含上一帧玻璃内容）一起抓进来，形成自我递归。
@@ -278,16 +286,7 @@ public sealed class FloatScheduleGlassBackdrop
         //   只是为了让色散抽样不撞到缓冲边界被 clamp 成条纹。
         //   四边分别按虚拟桌面可用空间收缩：贴边停靠时外扩区必然越界，而越界部分 BitBlt 给纯黑，
         //   宁可该侧退化为 clamp（等贴边滑出时本来就停采样），也不能整帧拒掉导致玻璃整块消失。
-        int pad = FloatScheduleScreenCapture.GetRefractionPadding(w, h);
-        int padL = pad, padT = pad, padR = pad, padB = pad;
-        if (FloatScheduleScreenCapture.TryGetVirtualScreenBounds(out int vx, out int vy, out int vw, out int vh))
-        {
-            padL = Math.Clamp(ox - vx, 0, pad);
-            padT = Math.Clamp(oy - vy, 0, pad);
-            padR = Math.Clamp(vx + vw - (ox + w), 0, pad);
-            padB = Math.Clamp(vy + vh - (oy + h), 0, pad);
-        }
-        int capW = w + padL + padR, capH = h + padT + padB;
+        ComputeSamplingRect(ox, oy, w, h, out int padL, out int padT, out int capW, out int capH);
 
         EnsureBuffers(capW, capH);
 
@@ -326,6 +325,54 @@ public sealed class FloatScheduleGlassBackdrop
         FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, capW, capH, cornerPx,
             padL, padT, w, h, true, transparentCenter: true);
 
+        PublishFrame(capW, capH, padL, padT, w, h);
+        return true;
+    }
+
+    /// <summary>
+    /// 采样矩形 = 卡片矩形四边各外扩 pad 像素（折射色散需要一点点外侧取样源）。
+    /// 四边分别按虚拟桌面可用空间收缩：贴边时外扩区必然越界，越界部分抓到的是纯黑，
+    /// 宁可该侧退化为 clamp，也不能整帧拒掉导致玻璃整块消失。
+    /// </summary>
+    static void ComputeSamplingRect(int ox, int oy, int w, int h,
+        out int padL, out int padT, out int capW, out int capH)
+    {
+        int pad = FloatScheduleScreenCapture.GetRefractionPadding(w, h);
+        padL = pad; padT = pad;
+        int padR = pad, padB = pad;
+        if (FloatScheduleScreenCapture.TryGetVirtualScreenBounds(out int vx, out int vy, out int vw, out int vh))
+        {
+            padL = Math.Clamp(ox - vx, 0, pad);
+            padT = Math.Clamp(oy - vy, 0, pad);
+            padR = Math.Clamp(vx + vw - (ox + w), 0, pad);
+            padB = Math.Clamp(vy + vh - (oy + h), 0, pad);
+        }
+        capW = w + padL + padR;
+        capH = h + padT + padB;
+    }
+
+    /// <summary>
+    /// 【桌面图标层专用】以桌面壁纸位图作为折射源（代替抓屏）。坐标语义与抓屏路径完全一致：
+    /// 屏幕物理像素，采样矩形 = 卡片矩形外扩 pad，折射核心与黑帧判定都不需要（壁纸不会拍到自己）。
+    /// 读不到壁纸（动态壁纸 / 纯色桌面 / 解码失败）时返回 false 并置 idle，
+    /// 让调用方保持上一帧、且**不要**触发"抓帧失败自愈"（那只会白白刷日志）。
+    /// </summary>
+    bool CaptureAndRefractWallpaper(int ox, int oy, int w, int h, double cornerPx, out bool idle)
+    {
+        idle = true;
+        // 已排除出捕获的窗口在变成桌面子窗口后该亲和性已经失效；顺手归还，别让截图/录屏永远拍不到它
+        if (IsCaptureExclusionActive) ReleaseCaptureExclusion();
+
+        ComputeSamplingRect(ox, oy, w, h, out int padL, out int padT, out int capW, out int capH);
+        EnsureBuffers(capW, capH);
+        if (!FloatScheduleWallpaperSource.TryFillRegion(ox - padL, oy - padT, capW, capH, _capBuf!))
+        {
+            LastRejectReason = "桌面层模式：读不到桌面壁纸位图，保持上一帧";
+            return false;
+        }
+
+        FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, capW, capH, cornerPx,
+            padL, padT, w, h, true, transparentCenter: true);
         PublishFrame(capW, capH, padL, padT, w, h);
         return true;
     }

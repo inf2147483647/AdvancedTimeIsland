@@ -455,6 +455,9 @@ public class PluginSettingsPage : UserControl
     private List<int>? _remainingIndices;
     private bool _isTyping;
     private ToggleSwitch? _experimentalToggle;
+    private Border? _cautionBanner;
+    private FluentIcon? _cautionIcon;
+    private TextBlock? _cautionText;
 
     /// <summary>
     /// 「管理启用的功能」表格中的一行：功能名 / 注释 / 是否启用，以及该行与设置项的读写映射。
@@ -918,6 +921,15 @@ public class PluginSettingsPage : UserControl
 
     private void OnManageFeaturesClick(object? sender, RoutedEventArgs e)
     {
+        OpenFeatureDrawer();
+    }
+
+    /// <summary>
+    /// 打开「管理启用的功能」抽屉（本页按钮与「规避拦截」里的提示条按钮共用）。
+    /// 打开前按设置同步勾选状态，丢弃上次未提交的改动。
+    /// </summary>
+    public void OpenFeatureDrawer()
+    {
         SyncFeatureTogglesFromSettings();
 
         var host = ResolveFeatureDrawerHost();
@@ -1182,40 +1194,48 @@ public class PluginSettingsPage : UserControl
     /// </summary>
     private void InitializeFeatureItems()
     {
-        AddFeature("农历", "",
+        AddFeature("农历", "默认打开，更改后需重启生效。",
             s => s.EnableLunarCalendar, (s, v) => s.EnableLunarCalendar = v);
 
-        AddFeature("地方时", "",
+        AddFeature("地方时", "默认打开，更改后需重启生效。",
             s => s.EnableLocalSolarTime, (s, v) => s.EnableLocalSolarTime = v);
 
-        AddFeature("区时", "",
+        AddFeature("区时", "默认打开，更改后需重启生效。",
             s => s.EnableTimeZoneTime, (s, v) => s.EnableTimeZoneTime = v);
 
-        AddFeature("星座", "",
+        AddFeature("星座", "默认打开，更改后需重启生效。",
             s => s.EnableXingZuo, (s, v) => s.EnableXingZuo = v);
 
-        AddFeature("节气", "",
+        AddFeature("节气", "默认打开，更改后需重启生效。",
             s => s.EnableJieQi, (s, v) => s.EnableJieQi = v);
 
-        AddFeature("宜忌", "",
+        AddFeature("宜忌", "默认打开，更改后需重启生效。",
             s => s.EnableDayYiJi, (s, v) => s.EnableDayYiJi = v);
 
-        AddFeature("生肖", "",
+        AddFeature("生肖", "默认打开，更改后需重启生效。",
             s => s.EnableShengXiao, (s, v) => s.EnableShengXiao = v);
 
-        AddFeature("节日", "",
+        AddFeature("节日", "默认打开，更改后需重启生效。",
             s => s.EnableFestival, (s, v) => s.EnableFestival = v);
 
+        // 原在「时间表悬浮窗 → 规避拦截」里的「对抗拦截」，移到这里与其它开关集中管理；提交后立即生效
+        AddFeature("悬浮窗对抗拦截", "默认关闭，更改后立刻生效，无需重启。开启后无视部分弹窗拦截对悬浮窗的拦截手段，请遵守学校规定，谨慎开启。",
+            s => s.FloatingScheduleAntiIntercept, (s, v) => s.FloatingScheduleAntiIntercept = v);
+
+        // 原「宿主保护 → 保护宿主窗口（对抗拦截）」，与悬浮窗的「对抗拦截」互不影响；提交后立即生效
+        AddFeature("宿主对抗拦截", "默认关闭，更改后立刻生效，无需重启。开启后无视部分弹窗拦截对宿主窗口的拦截手段，请遵守学校规定，谨慎开启。",
+            s => s.FloatingScheduleProtectHostWindow, (s, v) => s.FloatingScheduleProtectHostWindow = v);
+
         // 帧率折线图及其分析页面是否注册，默认关闭；开启需集控验证；采集依赖「实验性功能」
-        AddFeature("帧率折线", "控制帧率折线图及其分析页面是否注册。需先开启“实验性功能”。由关闭改为开启保存时需集控验证。",
+        AddFeature("帧率折线", "已被移除。默认关闭，更改后需重启生效，需先开启“实验性功能”。由关闭改为开启保存时需集控验证。",
             s => s.EnableFpsChart, (s, v) => s.EnableFpsChart = v, requiresVerification: true);
 
         // 170+ 汉服页面与「汉服指南」标签页、汉服 Markdown 下载，默认关闭；开启需集控验证
-        AddFeature("汉服指南", "关闭后不再注册 170+ 汉服页面与“汉服指南”标签页，也不再下载汉服 Markdown。需先开启“实验性功能”。由关闭改为开启保存时需集控验证。",
+        AddFeature("汉服指南", "默认关闭，更改后需重启生效。",
             s => s.EnableHanfuGuide, (s, v) => s.EnableHanfuGuide = v, requiresVerification: true);
 
         // 「小工具」页（时间格式转换 / 时间计算器 / 注释），默认关闭；开启需集控验证
-        AddFeature("小工具", "关闭后设置导航栏不再显示“小工具”页（内含“时间格式转换”“时间计算器”“注释”）。此项需重启 ClassIsland 后生效。由关闭改为开启保存时需集控验证。",
+        AddFeature("小工具", "默认开启，更改后需重启生效。",
             s => s.EnableUtilities, (s, v) => s.EnableUtilities = v, requiresVerification: true);
     }
 
@@ -1265,40 +1285,34 @@ public class PluginSettingsPage : UserControl
         root.Children.Add(header);
 
         // ---------- 重启提示条 ----------
-        var cautionBrush = GetThemeBrush("SystemFillColorCautionBrush",
-            ThemeHelper.IsDarkTheme() ? new SolidColorBrush(Color.Parse("#FCE100")) : new SolidColorBrush(Color.Parse("#9D5D00")));
-        var cautionBackground = GetThemeBrush("SystemFillColorCautionBackgroundBrush",
-            ThemeHelper.IsDarkTheme() ? new SolidColorBrush(Color.Parse("#433519")) : new SolidColorBrush(Color.Parse("#FFF4CE")));
-
         var cautionPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        cautionPanel.Children.Add(new FluentIcon("\uF430")
+        _cautionIcon = new FluentIcon("\uF430")
         {
             FontSize = 17,
-            Foreground = cautionBrush,
             VerticalAlignment = VerticalAlignment.Center
-        });
-        cautionPanel.Children.Add(new TextBlock
+        };
+        cautionPanel.Children.Add(_cautionIcon);
+        _cautionText = new TextBlock
         {
             Text = "改变配置后请记得点击“应用并重启”以应用您的设置",
             FontSize = 13,
-            Foreground = ThemeHelper.GetTextBrush(),
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
-        });
+        };
+        cautionPanel.Children.Add(_cautionText);
 
-        var cautionBanner = new Border
+        _cautionBanner = new Border
         {
             Margin = new Thickness(16, 8, 16, 12),
             Padding = new Thickness(12, 0),
             Height = 40,
             CornerRadius = new CornerRadius(4),
             BorderThickness = new Thickness(1),
-            Background = cautionBackground,
-            BorderBrush = cautionBrush,
             Child = cautionPanel
         };
-        Grid.SetRow(cautionBanner, 1);
-        root.Children.Add(cautionBanner);
+        ApplyCautionBannerTheme();
+        Grid.SetRow(_cautionBanner, 1);
+        root.Children.Add(_cautionBanner);
 
         // ---------- 功能表格 ----------
         var table = CreateFeatureTable();
@@ -1348,16 +1362,32 @@ public class PluginSettingsPage : UserControl
     }
 
     /// <summary>
-    /// 读取 ClassIsland / FluentAvalonia 主题资源画刷，取不到时回退到给定画刷。
+    /// 重启提示条按当前深浅主题取色。
+    /// 不能查 <c>SystemFillColorCaution*</c> 资源：App 级 <c>TryFindResource</c> 拿到的是浅色主题那一份
+    /// （深色主题下会得到亮黄底 + 白字，整条几乎看不见），所以这里直接按 IsDarkTheme 给两套固定色。
     /// </summary>
-    private static IBrush GetThemeBrush(string resourceKey, IBrush fallback)
+    private void ApplyCautionBannerTheme()
     {
-        if (Application.Current?.TryFindResource(resourceKey, out var value) == true && value is IBrush brush)
+        if (_cautionBanner == null)
         {
-            return brush;
+            return;
         }
 
-        return fallback;
+        var isDark = ThemeHelper.IsDarkTheme();
+        var accent = new SolidColorBrush(Color.Parse(isDark ? "#FCE100" : "#9D5D00"));
+
+        _cautionBanner.Background = new SolidColorBrush(Color.Parse(isDark ? "#433519" : "#FFF4CE"));
+        _cautionBanner.BorderBrush = accent;
+
+        if (_cautionIcon != null)
+        {
+            _cautionIcon.Foreground = accent;
+        }
+
+        if (_cautionText != null)
+        {
+            _cautionText.Foreground = ThemeHelper.GetTextBrush();
+        }
     }
 
     private void OnExperimentalToggled(bool isEnabled)
@@ -1538,6 +1568,7 @@ public class PluginSettingsPage : UserControl
             _echoHoleDisplayText.Foreground = _echoHoleShowingPlaceholder
                 ? ThemeHelper.GetSubTextBrush()
                 : ThemeHelper.GetTextBrush();
+        ApplyCautionBannerTheme();
     }
 
     private void AddSettingsExpanderItem(Control expander, string content, string description, Control? footerContent)

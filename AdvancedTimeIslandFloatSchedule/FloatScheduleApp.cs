@@ -56,11 +56,13 @@ internal class FloatScheduleApp : Application
             OpenAdvancedSettings = () => MainWindow?.RequestOpenAdvancedSettings(),
             SetLayerTopmost = () => MainWindow?.RequestSetLayerTopmost(),
             SetLayerBottom = () => MainWindow?.RequestSetLayerBottom(),
+            SetLayerDesktop = () => MainWindow?.RequestSetLayerDesktop(),
+            SetLayerWallpaper = () => MainWindow?.RequestSetLayerWallpaper(),
             ToggleHidden = () => MainWindow?.ToggleTrayHidden(),
             ResetWindow = () => MainWindow?.RequestResetWindow(),
             Restart = () => MainWindow?.RequestRestart(),
             ExitToBuiltIn = () => MainWindow?.RequestExitByUser(),
-            IsTopmost = () => MainWindow?.IsTopmost ?? false,
+            Layer = () => MainWindow?.Layer ?? 0,
             IsHidden = () => MainWindow?.IsTrayHidden ?? false,
         });
     }

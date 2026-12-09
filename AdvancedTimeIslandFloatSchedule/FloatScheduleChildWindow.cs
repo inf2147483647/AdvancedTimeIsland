@@ -121,7 +121,18 @@ internal sealed class FloatScheduleChildWindow : Window
             if (_snap.IgnoreExternalClose) e.Cancel = true;
         };
         // 视频材质：窗口真正关闭时停止解码线程并释放文件（避免后台线程继续解码）。
-        Closed += (_, _) => FloatScheduleVideoMaterial.Detach(_card);
+        Closed += (_, _) =>
+        {
+            FloatScheduleVideoMaterial.Detach(_card);
+            // 【桌面图标层】父窗口（explorer 的 Progman/WorkerW）销毁会**连带销毁**本窗口，
+            //  这条路径不经过 Closing、无法拦下，窗口已不可恢复 → 用专用退出码退出，
+            //  由插件立刻重启子进程（新窗口启动后先按置底回退，桌面恢复后自动收回桌面层）。
+            if (!_allowClose && _snap.Layer >= 2)
+            {
+                // 从后台线程退出：Closed 回调里直接 Environment.Exit 会卡在 Avalonia 生命周期收尾
+                try { System.Threading.Tasks.Task.Run(() => Environment.Exit(FloatScheduleIpc.ExitCodeDesktopHostLost)); } catch { }
+            }
+        };
 
         // 【防隐藏窗口】外部拦截器关不掉窗口时会改为"软屏蔽"：SW_HIDE / 最小化 / DWM cloak / 移出屏幕。
         //  这些都不经过 Closing，只能自检真实 HWND 后主动恢复（恢复用 SW_SHOWNOACTIVATE 不抢焦点）。
@@ -903,8 +914,8 @@ internal sealed class FloatScheduleChildWindow : Window
     //  打开设置页 / 高级外观 / 层级 / 复位 / 重启都必须走 ClassIsland 进程（设置持久化与页面导航在宿主内），
     //  子进程只负责把动作名经管道发过去，不自行改设置，避免两侧状态分叉。
 
-    /// <summary>当前是否置顶（托盘菜单勾选态）。</summary>
-    public bool IsTopmost => _snap.Layer == 1;
+    /// <summary>当前层级（托盘菜单勾选态）：0=置底 1=置顶 2=桌面图标层 3=壁纸层。</summary>
+    public int Layer => _snap.Layer;
 
     /// <summary>是否被托盘菜单手动隐藏。</summary>
     public bool IsTrayHidden => _trayHidden;
@@ -919,6 +930,10 @@ internal sealed class FloatScheduleChildWindow : Window
     public void RequestSetLayerTopmost() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerTopmost);
 
     public void RequestSetLayerBottom() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerBottom);
+
+    public void RequestSetLayerDesktop() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerDesktop);
+
+    public void RequestSetLayerWallpaper() => SendTrayCommand(FloatScheduleTrayCommand.SetLayerWallpaper);
 
     public void RequestResetWindow() => SendTrayCommand(FloatScheduleTrayCommand.ResetWindow);
 
@@ -1438,6 +1453,15 @@ internal sealed class FloatScheduleChildWindow : Window
         try
         {
             ApplyExStylesSafe();
+            if (_snap.Layer >= 2)   // 2=桌面图标层 3=壁纸层（两者都是"挂到 explorer 桌面窗口下"的子窗口）
+            {
+                // z-order 探针在子窗口上只描述"同级兄弟"次序，恒定为"被抬起"→ 必须整体跳过
+                try { if (Topmost) Topmost = false; } catch { }   // 置顶残留的 WS_EX_TOPMOST 会破坏同级 z 序
+                ApplyDesktopHostLayer(_snap.Layer == 3, opportunistic);
+                return;
+            }
+            // 离开桌面层：先摘掉父窗口，否则下面的屏幕坐标 SetWindowPos 会被当成父客户区相对坐标
+            try { FloatScheduleDesktopHost.Detach(hwnd); } catch { }
             if (_snap.Layer == 1)   // Topmost
             {
                 bool needTop = true;
@@ -1449,14 +1473,75 @@ internal sealed class FloatScheduleChildWindow : Window
             }
             else
             {
-                bool needBottom = FloatScheduleNative.IsRaisedAboveForeignWindow(hwnd);
-                if (needBottom && (!opportunistic || AllowOpportunisticBottomPush()))
-                    FloatScheduleNative.SetWindowPos(hwnd, FloatScheduleNative.HWND_BOTTOM, 0, 0, 0, 0,
-                        FloatScheduleNative.SWP_NOMOVE | FloatScheduleNative.SWP_NOSIZE | FloatScheduleNative.SWP_NOACTIVATE |
-                        FloatScheduleNative.SWP_NOSENDCHANGING | FloatScheduleNative.SWP_NOOWNERZORDER);
+                ApplyBottomLayer(opportunistic);
             }
         }
         catch { }
+    }
+
+    /// <summary>彻底置底（z-order 条件断言 + 置底竞争防护）。桌面图标层不可用时也复用它做临时回退。</summary>
+    void ApplyBottomLayer(bool opportunistic)
+    {
+        var hwnd = Hwnd;
+        if (hwnd == IntPtr.Zero) return;
+        bool needBottom = FloatScheduleNative.IsRaisedAboveForeignWindow(hwnd);
+        if (needBottom && (!opportunistic || AllowOpportunisticBottomPush()))
+            FloatScheduleNative.SetWindowPos(hwnd, FloatScheduleNative.HWND_BOTTOM, 0, 0, 0, 0,
+                FloatScheduleNative.SWP_NOMOVE | FloatScheduleNative.SWP_NOSIZE | FloatScheduleNative.SWP_NOACTIVATE |
+                FloatScheduleNative.SWP_NOSENDCHANGING | FloatScheduleNative.SWP_NOOWNERZORDER);
+    }
+
+    /// <summary>
+    /// 嵌入桌面系层级（2=图标层 / 3=壁纸层）：把窗口挂到 explorer 的桌面窗口下（幂等）。
+    /// 挂接后 z 序由 explorer 管理；宿主尚未重建（explorer 重启中）时**临时回退到置底**，
+    /// 宿主回来后限频重试成功即自动收回。
+    /// </summary>
+    void ApplyDesktopHostLayer(bool wallpaperLevel, bool opportunistic)
+    {
+        var hwnd = Hwnd;
+        if (hwnd == IntPtr.Zero) return;
+        bool attached = FloatScheduleDesktopHost.IsAttachedToLevel(hwnd, wallpaperLevel);
+        if (attached)
+        {
+            // 宿主只覆盖主显示器：显式刷新（拖动结束、显示、设置变更）时把越界窗口拉回，避免被裁剪成"消失"。
+            // 周期刷新不做，避免与用户拖动互相拉扯。
+            if (!opportunistic) FloatScheduleDesktopHost.ClampIntoHost(hwnd);
+            return;
+        }
+        // 限频重试：EnumWindows 不便宜，周期刷新最多 2 次/秒
+        bool retryAllowed = !opportunistic || AllowDesktopAttachRetry();
+        string failure = "";
+        bool ok = retryAllowed && (wallpaperLevel
+            ? FloatScheduleDesktopHost.TryAttachWallpaperLevel(hwnd, out failure)
+            : FloatScheduleDesktopHost.TryAttach(hwnd, out failure));
+        if (ok)
+        {
+            _desktopLayerAttachFailedLogged = false;
+            if (!opportunistic) FloatScheduleDesktopHost.ClampIntoHost(hwnd);
+            return;
+        }
+        if (retryAllowed && !_desktopLayerAttachFailedLogged)
+        {
+            _desktopLayerAttachFailedLogged = true;
+            string name = wallpaperLevel ? "壁纸层" : "桌面图标层";
+            // 子进程 stderr 宿主侧不实时落盘 → 走管道 Log 交给插件写宿主日志
+            try { _pipe.Send(FloatScheduleIpcMsgType.Log, new FloatScheduleLogPayload { Level = "warn", Message = $"悬浮窗{name}暂不可用（{failure}），先按置底显示，桌面恢复后自动收回" }); } catch { }
+        }
+        // 挂到了"另一个"桌面系层级（图标层 ↔ 壁纸层互切失败）：必须先摘下来再置底，
+        //  否则窗口仍是 explorer 的子窗口，"置底"无效、且会一直贴在错误的那一层。
+        if (FloatScheduleDesktopHost.IsAttached(hwnd)) FloatScheduleDesktopHost.Detach(hwnd);
+        ApplyBottomLayer(opportunistic);
+    }
+
+    bool _desktopLayerAttachFailedLogged;
+    long _lastDesktopAttachAttemptTick = -10_000;
+
+    bool AllowDesktopAttachRetry()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastDesktopAttachAttemptTick < 500) return false;
+        _lastDesktopAttachAttemptTick = now;
+        return true;
     }
 
     bool AllowOpportunisticBottomPush()
@@ -1651,6 +1736,7 @@ internal sealed class FloatScheduleChildWindow : Window
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
         if (!isMouseLeft && !isTouchOrPen) return;
         if (_dragActive) return;
+        DisarmDragCaptureGrace();
         try
         {
             // 【按下瞬间】先唤醒渲染帧保温：让紧随其后的 SizeToContent 切换、布局与重绘落在同一合成帧。
@@ -1690,6 +1776,9 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (!_dragActive) return;
         if (_dragPointer != null && !ReferenceEquals(e.Pointer, _dragPointer)) return;
+        // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
+        DisarmDragCaptureGrace();
+        EnsureDragCapture(e.Pointer);
         try
         {
             PingRenderKeepAlive();   // 拖动：位置在变，保持渲染帧热
@@ -1742,8 +1831,36 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (!_dragActive) return;
         if (_dragPointer != null && !ReferenceEquals(e.Pointer, _dragPointer)) return;
-        EndDrag();
+        // 【不立即收尾】桌面图标层下窗口是 explorer 桌面的子窗口，触摸按下时系统会把激活交给桌面根窗口，
+        //  Avalonia 可能随即判定本窗失活并主动释放指针捕获；若此时直接 EndDrag，会表现为"手指还按着却不跟手"。
+        //  改为进入 400ms 宽限期：期间再来 PointerMoved 就重新捕获继续拖，真松手/超时才收尾。
+        ArmDragCaptureGrace();
     }
+
+    /// <summary>拖拽捕获宽限期（400ms）：期间重新收到移动事件即视为"拖动仍在继续"。</summary>
+    void ArmDragCaptureGrace()
+    {
+        _dragCaptureGraceTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(400), DispatcherPriority.Background,
+            (_, _) => EndDrag());
+        _dragCaptureGraceTimer.Stop();
+        _dragCaptureGraceTimer.Start();
+    }
+
+    void DisarmDragCaptureGrace() => _dragCaptureGraceTimer?.Stop();
+
+    /// <summary>拖拽中若捕获已丢失则补一次捕获（幂等；触摸/笔在子窗口下可能拿不到系统捕获，失败忽略）。</summary>
+    void EnsureDragCapture(IPointer? pointer)
+    {
+        if (pointer == null) return;
+        try
+        {
+            if (ReferenceEquals(pointer.Captured, _card)) return;
+            pointer.Capture(_card);
+        }
+        catch { }
+    }
+
+    DispatcherTimer? _dragCaptureGraceTimer;
 
     // ===================== 果冻效果 =====================
 
@@ -1938,6 +2055,7 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (!_dragActive) return;
         _dragActive = false;
+        DisarmDragCaptureGrace();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefresh = false;
         // 形变中：先把基准锚点钉到最终落点（回弹期间窗口位置 = 锚点 + 中心补偿）
         if (_jellySizing && _dragPendingValid) { _jellyAnchorPx = _dragPendingPos; _dragPendingValid = false; }

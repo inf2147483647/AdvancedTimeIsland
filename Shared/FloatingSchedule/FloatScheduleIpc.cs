@@ -33,6 +33,8 @@ public static class FloatScheduleTrayCommand
     public const string OpenAdvancedSettings = "openAdvancedSettings";
     public const string SetLayerTopmost = "layerTopmost";
     public const string SetLayerBottom = "layerBottom";
+    public const string SetLayerDesktop = "layerDesktop";
+    public const string SetLayerWallpaper = "layerWallpaper";
     public const string ResetWindow = "resetWindow";
     public const string Restart = "restart";
 }
@@ -135,6 +137,9 @@ public static class FloatScheduleIpc
     // 子进程自检发现"自己已被新版插件淘汰"（自身 exe 内容指纹 ≠ 插件下发的指纹）→ 主动退出。
     // 宿主据此识别为**计划内重启**（不受"意外退出"限频约束），立即用新构建重启一个新子进程。
     public const int ExitCodeSelfUpdate = 47;
+    // 桌面图标层：桌面宿主（explorer 的 Progman/WorkerW）销毁会连带销毁子进程的窗口，
+    // 窗口已不可恢复 → 用专用退出码退出，由插件立刻重启（新窗口先按置底回退，桌面恢复后自动收回）。
+    public const int ExitCodeDesktopHostLost = 48;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 

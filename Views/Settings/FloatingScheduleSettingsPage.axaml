@@ -199,7 +199,7 @@
             <compat:CompatSettingsExpander Header="窗口与高级"
                                            Description="窗口层级、层级保护刷新频率与自动隐藏规则（高级设置）">
                 <compat:CompatSettingsExpanderItem Content="悬浮窗层级"
-                                                   Description="默认置底不会遮挡其他窗口；不推荐置顶，可能遮挡应用">
+                                                   Description="默认置底不会遮挡其他窗口；不推荐置顶，可能遮挡应用；&#10;嵌入桌面会与桌面图标同层（不遮挡任何窗口，也不会被 Win+D 隐藏）；&#10;嵌入壁纸比桌面更靠底，会盖住壁纸（需系统支持桌面壁纸/图标拆分，失败自动回退置底）。">
                     <compat:CompatSettingsExpanderItem.Footer>
                         <ComboBox x:Name="LayerCombo"
                                   Width="200"
@@ -207,6 +207,8 @@
                                   SelectionChanged="LayerCombo_SelectionChanged">
                             <ComboBoxItem>置底</ComboBoxItem>
                             <ComboBoxItem>置顶（不推荐）</ComboBoxItem>
+                            <ComboBoxItem>嵌入桌面</ComboBoxItem>
+                            <ComboBoxItem>嵌入壁纸（图标之下）</ComboBoxItem>
                         </ComboBox>
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
@@ -273,9 +275,10 @@
                 </compat:CompatSettingsExpanderItem>
             </compat:CompatSettingsExpander>
 
-            <!-- 4. 规避拦截（主开关已移入展开部分第一项，折叠栏头只作分组标题） -->
+            <!-- 4. 规避拦截（主开关已移入展开部分第一项，折叠栏头只作分组标题）
+                 「对抗拦截」与「保护宿主窗口」已移至「插件设置 → 管理启用的功能」表格。 -->
             <compat:CompatSettingsExpander Header="规避拦截（AdvancedTimeIslandFloatScheduleHide）"
-                                           Description="随机窗口名、增强随机、阻止截图与对抗拦截等规避弹窗拦截工具的设置">
+                                           Description="随机窗口名、增强随机与阻止截图等规避弹窗拦截工具的设置（对抗拦截已移至「管理启用的功能」）">
                 <compat:CompatSettingsExpanderItem Content="随机窗口名"
                                                    Description="为了防止弹窗拦截工具把时间表悬浮窗拦截，建议开启此项。">
                     <compat:CompatSettingsExpanderItem.Footer>
@@ -298,25 +301,9 @@
                                       IsCheckedChanged="PreventCaptureToggle_Changed" />
                     </compat:CompatSettingsExpanderItem.Footer>
                 </compat:CompatSettingsExpanderItem>
-                <compat:CompatSettingsExpanderItem Content="对抗拦截"
-                                                   Description="同时拦截两类手段：① 外部程序向悬浮窗发送关闭信号（WM_CLOSE、Alt+F4 触发的 SC_CLOSE 等）——直接忽略，不关闭也不隐藏；② 关不掉时改用的软屏蔽（ShowWindow/SW_HIDE、最小化、DWM 遮蔽、移出屏幕）——每 50 毫秒自检并恢复显示（不抢焦点），2 秒内被拦截超过 2 次则暂停恢复并逐步加长冷却（10 秒起，最长 60 秒），宁可暂时不显示也不产生高频亮/灭闪烁。两者必须同时开启才挡得住希沃管家一类管理软件，故合并为一个开关。任务管理器的“结束任务”等强制终止与进程挂起无法防御。">
-                    <compat:CompatSettingsExpanderItem.Footer>
-                        <ToggleSwitch x:Name="AntiInterceptToggle"
-                                      IsCheckedChanged="AntiInterceptToggle_Changed" />
-                    </compat:CompatSettingsExpanderItem.Footer>
-                </compat:CompatSettingsExpanderItem>
-            </compat:CompatSettingsExpander>
-
-            <!-- 4.1 宿主保护：独立开关，与悬浮窗的「规避拦截」互不影响 -->
-            <compat:CompatSettingsExpander Header="宿主保护（ClassIslandAgainst）"
-                                           Description="独立于悬浮窗的规避设置，单独控制 ClassIsland 主窗口的防隐藏保护">
-                <compat:CompatSettingsExpanderItem Content="保护宿主窗口（对抗拦截）"
-                                                   Description="独立开关，与悬浮窗的「对抗拦截」互不影响。① 防隐藏：被外部程序隐藏（ShowWindow/SW_HIDE）、DWM 遮蔽或移出屏幕时，50ms 内恢复宿主主窗口；② 丢弃关闭信号：外部程序直接发往主窗口的 WM_CLOSE 会被忽略。点右上角关闭按钮、Alt+F4、ClassIsland 自身的退出入口与更新重启均正常生效。不恢复用户主动最小化。">
-                    <compat:CompatSettingsExpanderItem.Footer>
-                        <ToggleSwitch x:Name="ProtectHostWindowToggle"
-                                      IsCheckedChanged="ProtectHostWindowToggle_Changed" />
-                    </compat:CompatSettingsExpanderItem.Footer>
-                </compat:CompatSettingsExpanderItem>
+                <!-- 原「对抗拦截」所在位置：指向「管理启用的功能」的提示条。
+                     InfoBar 在 FA2 / FA3 里类型名不同，只能在代码里创建后放进这里。 -->
+                <StackPanel x:Name="AntiInterceptHintHost" />
             </compat:CompatSettingsExpander>
 
             <!-- 5. 独立进程模式（非 Windows 平台整组禁用） -->

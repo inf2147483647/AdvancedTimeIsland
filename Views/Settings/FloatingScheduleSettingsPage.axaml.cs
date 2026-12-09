@@ -46,6 +46,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         try
         {
             InitializeComponent();
+            BuildAntiInterceptHint();
             WireSettings();
             _initialized = true;
             IntroAnimationHelper.EnableSmoothScroll(this);
@@ -62,6 +63,28 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
     }
 
     // ==================== 初始化（初始值 + 外部设置变化同步 + 状态轮询） ====================
+    /// <summary>
+    /// 在「对抗拦截」原来的位置放一条信息条，指引用户去「管理启用的功能」里找它。
+    /// InfoBar 的 ActionButton 直接打开那个抽屉（跳回「主设置」标签页再展开）。
+    /// </summary>
+    private void BuildAntiInterceptHint()
+    {
+        var infoBar = FluentAvaloniaCompatibilityHelper.CreateInfoBar();
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Severity",
+            FluentAvaloniaCompatibilityHelper.GetInfoBarSeverityInformational());
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Title", "是否在找【对抗拦截】？");
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Message",
+            "「对抗拦截」与「保护宿主窗口」已移至「管理启用的功能」表格，与其它功能开关集中管理。");
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "IsOpen", true);
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "IsClosable", false);
+
+        var openButton = new Button { Content = "管理启用的功能" };
+        openButton.Click += (_, _) => AboutPage.OpenFeatureManagementDrawer(this);
+        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "ActionButton", openButton);
+
+        AntiInterceptHintHost.Children.Add(infoBar);
+    }
+
     private void WireSettings()
     {
         var s = _settings;
@@ -86,7 +109,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         EdgeDelayItem.IsEnabled = s?.FloatingScheduleEdgeHide ?? false;
         EdgeDelayBox.Value = (decimal)Math.Clamp(s?.FloatingScheduleEdgeHideDelay ?? 3.0, 0.0, 60.0);
 
-        LayerCombo.SelectedIndex = (s?.FloatingScheduleWindowLayer ?? FloatingScheduleWindowLayer.Bottom) == FloatingScheduleWindowLayer.Bottom ? 0 : 1;
+        LayerCombo.SelectedIndex = LayerToIndex(s?.FloatingScheduleWindowLayer ?? FloatingScheduleWindowLayer.Bottom);
         RecheckCombo.SelectedIndex = RecheckModeToIndex(s?.FloatingScheduleTopmostRefreshMode ?? FloatingTopmostRefreshMode.Every50Ms);
         HideModeCombo.SelectedIndex = HideModeToIndex(s?.FloatingScheduleHideMode ?? FloatingScheduleHideMode.FollowHost);
 
@@ -94,8 +117,6 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         EnhancedToggle.IsChecked = (s?.FloatingScheduleRandomTitleEnhanced ?? false) && (s?.FloatingScheduleRandomTitle ?? false);
         EnhancedItem.IsEnabled = s?.FloatingScheduleRandomTitle ?? false;
         PreventCaptureToggle.IsChecked = s?.FloatingSchedulePreventCapture ?? false;
-        AntiInterceptToggle.IsChecked = s?.FloatingScheduleAntiIntercept ?? false;
-        ProtectHostWindowToggle.IsChecked = s?.FloatingScheduleProtectHostWindow ?? false;
 
         IndependentToggle.IsChecked = s?.FloatingScheduleIndependentProcess ?? false;
         RandomNameToggle.IsChecked = s?.FloatingScheduleRandomProcessName ?? false;
@@ -165,13 +186,29 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
         }
     }
 
-    /// <summary>把「窗口层级」下拉框对齐到当前设置值（托盘菜单「层级 → 置顶/置底」会从外部改它）。</summary>
+    /// <summary>把「窗口层级」下拉框对齐到当前设置值（托盘菜单「层级 → 置顶/置底/嵌入桌面」会从外部改它）。</summary>
     private void SyncLayerCombo()
     {
         if (_settings == null) return;
-        var index = _settings.FloatingScheduleWindowLayer == FloatingScheduleWindowLayer.Topmost ? 1 : 0;
+        var index = LayerToIndex(_settings.FloatingScheduleWindowLayer);
         if (LayerCombo.SelectedIndex != index) LayerCombo.SelectedIndex = index;
     }
+
+    private static int LayerToIndex(FloatingScheduleWindowLayer layer) => layer switch
+    {
+        FloatingScheduleWindowLayer.Topmost => 1,
+        FloatingScheduleWindowLayer.Desktop => 2,
+        FloatingScheduleWindowLayer.Wallpaper => 3,
+        _ => 0
+    };
+
+    private static FloatingScheduleWindowLayer LayerFromIndex(int index) => index switch
+    {
+        1 => FloatingScheduleWindowLayer.Topmost,
+        2 => FloatingScheduleWindowLayer.Desktop,
+        3 => FloatingScheduleWindowLayer.Wallpaper,
+        _ => FloatingScheduleWindowLayer.Bottom
+    };
 
     /// <summary>页面从"离开→回来"时，把可能被外部（托盘菜单 / 自动化）改过的关键项同步回控件。</summary>
     private void SyncFromSettings()
@@ -333,9 +370,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
     private void LayerCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (_settings == null) return;
-        _settings.FloatingScheduleWindowLayer = LayerCombo.SelectedIndex == 1
-            ? FloatingScheduleWindowLayer.Topmost
-            : FloatingScheduleWindowLayer.Bottom;
+        _settings.FloatingScheduleWindowLayer = LayerFromIndex(LayerCombo.SelectedIndex);
     }
 
     private void RecheckCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -426,17 +461,7 @@ public partial class FloatingScheduleSettingsPage : SettingsPageBase
             _settings.FloatingSchedulePreventCapture = PreventCaptureToggle.IsChecked == true;
     }
 
-    private void AntiInterceptToggle_Changed(object? sender, RoutedEventArgs e)
-    {
-        if (_settings != null)
-            _settings.FloatingScheduleAntiIntercept = AntiInterceptToggle.IsChecked == true;
-    }
-
-    private void ProtectHostWindowToggle_Changed(object? sender, RoutedEventArgs e)
-    {
-        if (_settings != null)
-            _settings.FloatingScheduleProtectHostWindow = ProtectHostWindowToggle.IsChecked == true;
-    }
+    // 「对抗拦截」与「保护宿主窗口」已移至「插件设置 → 管理启用的功能」表格，本页不再有对应控件。
 
     // ==================== 5. 独立进程模式 ====================
     private void IndependentToggle_Changed(object? sender, RoutedEventArgs e)

@@ -88,6 +88,12 @@ public class AboutPage : SettingsPageBase
     /// <summary>「首次安装欢迎提示」是否已在本页实例内处理过（防止页面反复挂载时重复展示）。</summary>
     private bool _welcomeGuideHandled;
 
+    /// <summary>本页「插件设置」标签页里的设置页实例（用于从其它设置页直接打开功能抽屉）。</summary>
+    private PluginSettingsPage? _pluginSettingsPage;
+
+    /// <summary>当前存活的「主设置」页（弱引用，避免设置页重建后仍被静态字段抓住）。</summary>
+    private static WeakReference<AboutPage>? _currentPage;
+
     public AboutPage() : this(null)
     {
     }
@@ -95,6 +101,7 @@ public class AboutPage : SettingsPageBase
     public AboutPage(PluginSettings? pluginSettings = null)
     {
         _pluginSettings = pluginSettings;
+        _currentPage = new WeakReference<AboutPage>(this);
 
         // 女装彩蛋状态不落盘，但跨页面重建保留：状态放在 Plugin.EasterEggSessionActive（进程内静态字段），
         // 页面重建（关闭设置窗口 / 切到别的设置页再回来）时从这里恢复，只有重启宿主（ClassIsland）才复位。
@@ -104,6 +111,43 @@ public class AboutPage : SettingsPageBase
 
         InitializeComponent();
         IntroAnimationHelper.EnableSmoothScroll(this);
+    }
+
+    /// <summary>
+    /// 从其它设置页跳回「主设置」并直接打开「管理启用的功能」抽屉。
+    /// 抽屉宿主挂在本页（AboutPage）上，所以必须先导航到这里；导航会创建或复用本页实例。
+    /// </summary>
+    public static void OpenFeatureManagementDrawer(Control? owner)
+    {
+        FluentAvaloniaCompatibilityHelper.NavigateToSettingsPage(owner, "AdvancedTimeIsland");
+        // 导航同步切页，但标签内容装载 / 布局在本轮之后完成，延后一轮再开抽屉
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_currentPage != null && _currentPage.TryGetTarget(out var page))
+            {
+                page.ShowFeatureManagementDrawer();
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    /// <summary>
+    /// 切到第一个标签页（插件设置）并打开功能抽屉；该标签内容尚未加载时先补加载。
+    /// </summary>
+    private void ShowFeatureManagementDrawer()
+    {
+        if (_tabControl == null)
+        {
+            return;
+        }
+
+        _tabControl.SelectedIndex = 0;
+        if (_pluginSettingsPage == null && _tabControl.SelectedItem is TabItem tab
+            && tab.Tag?.ToString() == "PluginSettings")
+        {
+            LoadTabContent(tab);
+        }
+
+        _pluginSettingsPage?.OpenFeatureDrawer();
     }
 
     private void InitializeComponent()
@@ -123,22 +167,6 @@ public class AboutPage : SettingsPageBase
             Margin = new Thickness(16),
             Spacing = 16
         };
-
-        if (_pluginSettings?.DisclaimerAccepted != true)
-        {
-            var disclaimerBar = FluentAvaloniaCompatibilityHelper.CreateInfoBar();
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "Severity", FluentAvaloniaCompatibilityHelper.GetInfoBarSeverityWarning());
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "Title", "免责声明");
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "Message", "插件内包含大量文本输入框，插件作者不对使用者在其中输入的内容做任何担保，如果使用者因输入不当内容导致造成不良影响，使用者需自行承担相关责任，插件作者概不负责。");
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "IsOpen", true);
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "IsClosable", true);
-            FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(disclaimerBar, "Margin", new Thickness(0, 0, 0, 8));
-            FluentAvaloniaCompatibilityHelper.AddInfoBarClosedHandler(disclaimerBar, (s, e) =>
-            {
-                _pluginSettings!.DisclaimerAccepted = true;
-            });
-            mainPanel.Children.Add(disclaimerBar);
-        }
 
         var iconBorder = CreateIconBorder();
         _iconBorder = iconBorder;
@@ -1017,6 +1045,7 @@ public class AboutPage : SettingsPageBase
                     // 抽屉宿主在根页面上：本页只提供取值委托与抽屉内容，宿主在点击时才被取用
                     // （避免本页创建时宿主尚未创建而注入 null）
                     pluginSettings.FeatureDrawerHostProvider = () => _drawerHost;
+                    _pluginSettingsPage = pluginSettings;
                     tabItem.Content = pluginSettings;
                     break;
                 case "EasterEgg":
