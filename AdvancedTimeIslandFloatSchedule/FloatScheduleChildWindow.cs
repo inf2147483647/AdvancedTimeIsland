@@ -658,6 +658,13 @@ internal sealed class FloatScheduleChildWindow : Window
             try { FloatScheduleNative.SetProcessDpiAwarenessContext(FloatScheduleNative.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } catch { }
         }
         ApplyExStylesSafe();
+        // 【Win32 原生触摸拖动】触摸/笔的按下-移动-抬手全部在窗口过程里处理（见 FloatScheduleNativeDrag 注释）：
+        //   Avalonia 的指针捕获在"不可激活窗口 + 系统激活迁移"下会被取消，永远等不到 Released。
+        _nativeDrag.Begin = BeginNativeDrag;
+        _nativeDrag.Move = MoveNativeDrag;
+        _nativeDrag.End = EndDrag;
+        _nativeDrag.CanStart = () => !_snap.ClickThrough && !_hideAnimActive;
+        _nativeDrag.Attach(hwnd);
         // 合成背板的圆角裁剪使用物理像素：窗口显示后拿到真实 DPI，把 DIP 圆角换算后再写回平台选项
         // （OnOpened 早于首帧渲染，此时更新仍能作用到即将创建的模糊背板几何）。
         try
@@ -1605,7 +1612,7 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             int current = (int)(long)FloatScheduleNative.GetWindowLong(hwnd, FloatScheduleNative.GWL_EXSTYLE);
             int target = FloatScheduleNative.ComputeDesiredExStyle(current, _snap.ClickThrough, _snap.PreventCapture,
-                _touchActivationBoost ? 1 : _snap.Layer,
+                _snap.Layer,
                 FloatScheduleMaterialApplier.SupportsSystemBackdrop(_snap.Material)
                 && FloatScheduleNativeBackdrop.SupportsThisSystem
                 && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(_snap.Material)
@@ -1617,12 +1624,6 @@ internal sealed class FloatScheduleChildWindow : Window
 
     bool _lastAppliedClickThrough;
 
-    /// <summary>
-    /// 触摸拖动期间临时允许激活（= 去掉 WS_EX_NOACTIVATE）。非置顶层为了不抢焦点/不被系统提升 z 序，
-    /// 常态是**不可激活**的，而系统不给不可激活窗口连续触摸指针流（首触点后就把流交给桌面/可激活目标），
-    /// 表现为"手指按下去完全拖不动、鼠标却正常"。松手后由 ApplyWindowLayer → ApplyExStylesSafe 还原。
-    /// </summary>
-    bool _touchActivationBoost;
     void ApplyClickThrough(bool force = false)
     {
         var hwnd = Hwnd;
@@ -1712,11 +1713,16 @@ internal sealed class FloatScheduleChildWindow : Window
 
     // ===================== 拖拽（统一指针事件模型，对齐主项目语义） =====================
 
+    readonly FloatScheduleNativeDrag _nativeDrag = new();
+
     bool _dragActive;
     IPointer? _dragPointer;
     PixelPoint _dragStartScreenPx;
     PixelPoint _dragStartWindowPx;
     long _lastDragMoveTs;   // 上次实际提交位置的 Stopwatch 时间戳（高精度，见 PointerMoved 注释）
+    bool _dragByTouch;      // 本次拖动由触摸/笔发起（系统取消触摸流后要接续鼠标事件，见 PointerMoved）
+    long _lastDragEventTs;  // 上次收到拖动事件的节拍（看门狗用）
+    DispatcherTimer? _dragWatchdogTimer;
     double _dragThrottleMs = 1000.0 / 60.0 * 0.5;   // 位置提交节流阈值（显示帧间隔的一半；60Hz→8.3ms，高刷按刷新率）
     PixelRect? _dragScreenBounds;                  // 间隔计算所依据的屏幕（换屏时重算刷新率）
     // ===== 果冻效果（仅液态玻璃材质：拖动时横向拉伸 / 纵向压缩，松手欠阻尼弹簧回弹）=====
@@ -1745,6 +1751,61 @@ internal sealed class FloatScheduleChildWindow : Window
     HorizontalAlignment _jellyPreHAlign;
     VerticalAlignment _jellyPreVAlign;
 
+    /// <summary>
+    /// 【Win32 原生触摸拖动】按下：参数是手指的屏幕物理像素坐标。
+    /// 只做"与鼠标按下相同"的准备工作（冻结自动尺寸、取消过渡动画、开启渲染帧节拍、记录锚点），
+    /// 之后的每一帧位移由 <see cref="MoveNativeDrag"/> 驱动，抬手由 EndDrag 收尾。
+    /// </summary>
+    void BeginNativeDrag(int screenX, int screenY)
+    {
+        if (_snap.ClickThrough || _hideAnimActive) return;
+        if (_dragActive) EndDrag();
+        try
+        {
+            PingRenderKeepAlive();
+            if (!_jellySizing) _preDragSizeMode = SizeToContent;
+            if (SizeToContent != SizeToContent.Manual) SizeToContent = SizeToContent.Manual;
+            _dragActive = true;
+            _dragPointer = null;            // 没有 Avalonia 指针：移动/抬手全由窗口过程给
+            _dragByTouch = true;
+            _lastDragEventTs = Environment.TickCount64;
+            StartGlassVSync();
+            _glassFrameSyncSession++;
+            _suppressTopmostRefresh = true;
+            CancelHideShow();
+            try { _edgeSlideOutDelayCts?.Cancel(); } catch { }
+            _edgeSlideOutPending = false;
+            _lastDragMoveTs = 0;
+            _dragPendingValid = false;
+            _dragThrottleMs = FloatScheduleDisplayRefresh.GetDragThrottleMs(Hwnd);
+            _dragScreenBounds = null;
+            _dragStartScreenPx = new PixelPoint(screenX, screenY);
+            ResetJellyForDrag();
+            BeginJellySizing();
+            _dragStartWindowPx = FloatScheduleNative.TryGetWindowTopLeft(Hwnd, out var tl) ? tl : Position;
+        }
+        catch { EndDrag(); }
+    }
+
+    /// <summary>【Win32 原生触摸拖动】移动：按当前手指位置算出窗口目标位并提交（与鼠标移动同一条渲染路径）。</summary>
+    void MoveNativeDrag(int screenX, int screenY)
+    {
+        if (!_dragActive) return;
+        _lastDragEventTs = Environment.TickCount64;
+        try
+        {
+            PingRenderKeepAlive();
+            SampleJellyDrag(screenX, screenY);
+            var target = ClampDragTargetToScreen(new PixelPoint(
+                _dragStartWindowPx.X + (screenX - _dragStartScreenPx.X),
+                _dragStartWindowPx.Y + (screenY - _dragStartScreenPx.Y)));
+            _lastDragMoveTs = 0;
+            _dragPendingValid = false;
+            ApplyDragFrame(target);
+        }
+        catch { EndDrag(); }
+    }
+
     void Card_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (_snap.ClickThrough) return;
@@ -1754,14 +1815,11 @@ internal sealed class FloatScheduleChildWindow : Window
         bool isMouseLeft = e.Pointer.Type == PointerType.Mouse && point.Properties.IsLeftButtonPressed;
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
         if (!isMouseLeft && !isTouchOrPen) return;
-        if (_dragActive) return;
+        // 触摸/笔的拖动由 Win32 窗口过程接管（FloatScheduleNativeDrag），这里只处理鼠标
+        if (isTouchOrPen) return;
+        // 上一次拖动没收到 Released 时先干净收尾，再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点瞬移。
+        if (_dragActive) EndDrag();
         DisarmDragCaptureGrace();
-        // 【触摸/笔】非置顶层常态带 WS_EX_NOACTIVATE：先临时放开激活，否则系统不会把连续触摸流交给本窗口
-        if (isTouchOrPen && _snap.Layer != 1)
-        {
-            _touchActivationBoost = true;
-            ApplyExStylesSafe();
-        }
         try
         {
             // 【按下瞬间】先唤醒渲染帧保温：让紧随其后的 SizeToContent 切换、布局与重绘落在同一合成帧。
@@ -1771,6 +1829,9 @@ internal sealed class FloatScheduleChildWindow : Window
             if (SizeToContent != SizeToContent.Manual) SizeToContent = SizeToContent.Manual;
             _dragActive = true;
             _dragPointer = e.Pointer;
+            _dragByTouch = isTouchOrPen;
+            _lastDragEventTs = Environment.TickCount64;
+            StartDragWatchdog();
             StartGlassVSync();              // 位移帧同步：拖动开始时启动渲染帧节拍（位置与背景在同一渲染帧提交）
             _glassFrameSyncSession++;       // 新一次拖动：作废上一次拖动遗留的异步"位置提交"任务
             _suppressTopmostRefresh = true;
@@ -1799,8 +1860,9 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerMoved(object? sender, PointerEventArgs e)
     {
-        if (!_dragActive) return;
-        if (_dragPointer != null && !ReferenceEquals(e.Pointer, _dragPointer)) return;
+        if (!_dragActive || _dragPointer == null) return;   // 触摸/笔拖动由 Win32 原生驱动接管
+        if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
+        _lastDragEventTs = Environment.TickCount64;
         // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
         DisarmDragCaptureGrace();
         EnsureDragCapture(e.Pointer);
@@ -1845,7 +1907,8 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
-        if (_dragActive && (_dragPointer == null || ReferenceEquals(e.Pointer, _dragPointer)))
+        if (_dragPointer == null) return;
+        if (_dragActive && ReferenceEquals(e.Pointer, _dragPointer))
         {
             EndDrag();
             try { e.Handled = true; } catch { }
@@ -1855,11 +1918,31 @@ internal sealed class FloatScheduleChildWindow : Window
     void Card_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
         if (!_dragActive) return;
-        if (_dragPointer != null && !ReferenceEquals(e.Pointer, _dragPointer)) return;
+        if (_dragPointer == null) return;
+        if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
         // 【不立即收尾】桌面图标层下窗口是 explorer 桌面的子窗口，触摸按下时系统会把激活交给桌面根窗口，
         //  Avalonia 可能随即判定本窗失活并主动释放指针捕获；若此时直接 EndDrag，会表现为"手指还按着却不跟手"。
         //  改为进入 400ms 宽限期：期间再来 PointerMoved 就重新捕获继续拖，真松手/超时才收尾。
         ArmDragCaptureGrace();
+    }
+
+    /// <summary>
+    /// 拖动看门狗：触摸指针流被系统取消时**不会再有 Released**（甚至不会有 PointerCaptureLost），
+    /// 只靠宽限期会漏 → 表现为"手指拿开了窗口还粘着走、点一下别处窗口瞬移过去"。
+    /// 这里在"连续 400ms 没有任何拖动事件"且"左键已松开"时收尾；左键仍按下时不动（可能只是停住不动）。
+    /// 触摸被提升成鼠标输入后，系统会同步左键状态，因此这条判据对触摸同样有效。
+    /// </summary>
+    void StartDragWatchdog()
+    {
+        _dragWatchdogTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, (_, _) =>
+        {
+            if (!_dragActive) { _dragWatchdogTimer?.Stop(); return; }
+            if (Environment.TickCount64 - _lastDragEventTs < 400) return;
+            if (FloatScheduleScreenCapture.IsLeftButtonDown()) return;
+            EndDrag();
+        });
+        _dragWatchdogTimer.Stop();
+        _dragWatchdogTimer.Start();
     }
 
     /// <summary>拖拽捕获宽限期（400ms）：期间重新收到移动事件即视为"拖动仍在继续"。</summary>
@@ -2080,6 +2163,8 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (!_dragActive) return;
         _dragActive = false;
+        _dragByTouch = false;
+        try { _dragWatchdogTimer?.Stop(); } catch { }
         DisarmDragCaptureGrace();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefresh = false;
         // 形变中：先把基准锚点钉到最终落点（回弹期间窗口位置 = 锚点 + 中心补偿）
@@ -2098,7 +2183,6 @@ internal sealed class FloatScheduleChildWindow : Window
             // 拖动结束：把"过渡动画基准位"同步成用户实际放置位，
             // 避免它长期停留在"上一次隐藏/显示过渡前"的旧位置（见 CancelHideShow 的根因说明）。
             _hideAnimBasePos = _jellySizing ? _jellyAnchorPx : Position;
-            _touchActivationBoost = false;   // 触摸拖动结束：撤销临时激活（随后 ApplyWindowLayer 会还原 NOACTIVATE）
             ApplyWindowLayer();
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
             if (_snap.Material == 3 && EffectiveVisible) _ = RefreshGlassBackdropAsync();

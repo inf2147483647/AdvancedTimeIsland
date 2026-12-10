@@ -247,15 +247,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //  取指针真实屏幕像素位置（该值与窗口自身位置无关，见 PointerMoved 推导），位移 = 当前屏幕位 - 按下屏幕位，
     //  叠加到按下时的窗口位置即得新位置。全程以"按下瞬间"为基准做绝对位移，避免增量累加漂移与 DPI 反馈回环。
     private bool _dragActiveAv;
-    /// <summary>
-    /// 触摸拖动期间临时允许激活（= 去掉 WS_EX_NOACTIVATE）。非置顶层常态不可激活，
-    /// 而系统不把连续触摸指针流交给不可激活窗口 → "手指按下完全拖不动、鼠标却正常"。
-    /// 松手后由 ApplyWindowLayer → ApplyExStylesAv 还原。
-    /// </summary>
-    private bool _touchActivationBoostAv;
     /// <summary>上一次应用过的层级（识别"进出桌面系层级"，切换时重置液态玻璃抓屏后端）。</summary>
     private int _glassLayerAppliedAv = -1;
     private IPointer? _dragPointerAv;
+    private readonly FloatScheduleNativeDrag _nativeDragAv = new();
+    private bool _dragByTouchAv;            // 本次拖动由触摸/笔发起（系统取消触摸流后接续鼠标事件）
+    private long _lastDragEventTsAv;        // 上次收到拖动事件的节拍（看门狗用）
+    private DispatcherTimer? _dragWatchdogTimerAv;
     private PixelPoint _dragStartScreenPxAv;    // 按下瞬间指针的屏幕物理像素位置
     private PixelPoint _dragStartWindowPxAv;    // 按下瞬间窗口位置（物理像素）
     // 【拖动 CPU 优化】触摸/笔的 PointerMoved 可达 120~240Hz，每事件写 Window.Position 会触发
@@ -2368,14 +2366,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (!isMouseLeft && !isTouchOrPen) return;
 
         // 已有拖拽进行中（另一指针正在拖）→ 忽略多指/多设备的第二触点，避免争抢位置。
-        if (_dragActiveAv) return;
+        // 上一次拖动没收到 Released（触摸流被系统取消，见看门狗注释）时先干净收尾，
+        // 再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点把窗口瞬移过去。
+        if (_dragActiveAv) EndDragAv();
         DisarmDragCaptureGraceAv();
-        // 【触摸/笔】非置顶层常态带 WS_EX_NOACTIVATE：先临时放开激活，否则系统不会把连续触摸流交给本窗口
-        if (isTouchOrPen && _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost)
-        {
-            _touchActivationBoostAv = true;
-            ApplyExStylesAv();
-        }
+        // 触摸/笔的拖动由 Win32 窗口过程接管（FloatScheduleNativeDrag），这里只处理鼠标
+        if (isTouchOrPen) return;
 
         try
         {
@@ -2388,6 +2384,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
             _dragActiveAv = true;
             _dragPointerAv = e.Pointer;
+            _dragByTouchAv = false;
+            _lastDragEventTsAv = Environment.TickCount64;
+            StartDragWatchdogAv();
             _suppressTopmostRefreshAv = true;   // 【修复：拖动闪烁】拖动期间抑制 z-order/exstyle 重设（EndDragAv 恢复）
             // 【隐藏/显示过渡动画】用户开始拖动 → 取消动画并让内容立即完全可见（隐藏条件由 500ms Tick 重评）
             CancelHideShowAv();
@@ -2460,10 +2459,101 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   被丢弃的尾帧记录到 _dragPendingPosAv，EndDrag（Released/CaptureLost）时补应用，位置不丢。
     //   【不出屏】目标位置 clamp 到所在屏幕工作区（窗口完整可见）；贴边隐藏激活时跳过 clamp
     //   （隐藏态窗口本来就要移出屏，由贴边状态机管理）。
+    /// <summary>
+    /// 【Win32 原生触摸拖动】按下：参数为手指的屏幕物理像素坐标。
+    /// 做与鼠标按下相同的准备工作（冻结自动尺寸、取消过渡动画、开启渲染帧节拍、记录锚点）。
+    /// </summary>
+    private void BeginNativeDragAv(int screenX, int screenY)
+    {
+        if (_window == null || _settings.FloatingScheduleClickThrough || _hideAnimActiveAv) return;
+        if (_dragActiveAv) EndDragAv();
+        try
+        {
+            PingRenderKeepAliveAv();
+            if (!_jellySizingAv) _preDragAvSizeMode = _window.SizeToContent;
+            if (SizeToContent.Manual != _window.SizeToContent) _window.SizeToContent = SizeToContent.Manual;
+
+            _dragActiveAv = true;
+            _dragPointerAv = null;          // 没有 Avalonia 指针：移动/抬手全由窗口过程给
+            _dragByTouchAv = true;
+            _lastDragEventTsAv = Environment.TickCount64;
+            _suppressTopmostRefreshAv = true;
+            CancelHideShowAv();
+            try { _edgeSlideOutDelayCtsAv?.Cancel(); } catch { }
+            _edgeSlideOutPendingAv = false;
+            _lastDragMoveTsAv = 0;
+            _dragPendingValidAv = false;
+            if (IsJellyEnabledAv() && _containerBorder != null)
+            {
+                _containerBorder.RenderTransformOrigin = RelativePoint.Center;
+                _containerBorder.RenderTransform = JellyScaleAv;
+                _jelly.Reset();
+                _jellyLastTs = 0;
+                _jellyTimer?.Stop();
+                JellyScaleAv.ScaleX = 1;
+                JellyScaleAv.ScaleY = 1;
+                if (_jellySizingAv) _jellyAnchorPxAv = _window.Position;
+                EndJellySizingAv();
+                BeginJellySizingAv();
+            }
+            _dragThrottleMsAv = FloatScheduleDisplayRefresh.GetDragThrottleMs(
+                _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
+            _dragScreenBoundsAv = null;
+            _dragStartScreenPxAv = new PixelPoint(screenX, screenY);
+            _dragStartWindowPxAv = _window.Position;
+            if (OperatingSystem.IsWindows())
+            {
+                var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect)) 
+                    _dragStartWindowPxAv = new PixelPoint(rect.Left, rect.Top);
+            }
+            StartGlassVSyncAv();
+            _glassFrameSyncSessionAv++;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "原生触摸拖动起拖失败，忽略。");
+            EndDragAv();
+        }
+    }
+
+    /// <summary>【Win32 原生触摸拖动】移动：按当前手指位置算窗口目标位并提交（与鼠标移动同一条渲染路径）。</summary>
+    private void MoveNativeDragAv(int screenX, int screenY)
+    {
+        if (!_dragActiveAv || _window == null) return;
+        _lastDragEventTsAv = Environment.TickCount64;
+        try
+        {
+            PingRenderKeepAliveAv();
+            if (IsJellyEnabledAv())
+            {
+                long jellyNow = System.Diagnostics.Stopwatch.GetTimestamp();
+                double dtMs = _jellyLastTs != 0
+                    ? (jellyNow - _jellyLastTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency
+                    : 0;
+                _jelly.OnDrag(screenX, screenY, dtMs);
+                _jellyLastTs = jellyNow;
+            }
+            var target = ClampDragTargetToScreenAv(new PixelPoint(
+                _dragStartWindowPxAv.X + (screenX - _dragStartScreenPxAv.X),
+                _dragStartWindowPxAv.Y + (screenY - _dragStartScreenPxAv.Y)));
+            _lastDragMoveTsAv = 0;
+            _dragPendingValidAv = false;
+            ApplyDragFrameAv(target);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "原生触摸拖动移动失败，收尾。");
+            EndDragAv();
+        }
+    }
+
     private void ContainerBorder_PointerMoved(object? sender, PointerEventArgs e)
     {
         if (!_dragActiveAv || _window == null) return;
-        if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
+        if (_dragPointerAv == null) return;   // 触摸/笔拖动由 Win32 原生驱动接管
+        if (!ReferenceEquals(e.Pointer, _dragPointerAv)) return;
+        _lastDragEventTsAv = Environment.TickCount64;
         // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
         DisarmDragCaptureGraceAv();
         EnsureDragCaptureAv(e.Pointer);
@@ -2652,12 +2742,33 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private DispatcherTimer? _dragCaptureGraceTimerAv;
 
+    /// <summary>
+    /// 拖动看门狗：触摸指针流被系统取消时不会再有 Released（甚至没有 PointerCaptureLost），
+    /// 只靠宽限期会漏 → "手指拿开了还粘着走、点一下别处窗口瞬移过去"。
+    /// 判据：连续 400ms 无拖动事件 **且左键已松开**（触摸提升成鼠标输入后系统会同步左键状态）。
+    /// </summary>
+    private void StartDragWatchdogAv()
+    {
+        _dragWatchdogTimerAv ??= new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, (_, _) =>
+        {
+            if (!_dragActiveAv) { _dragWatchdogTimerAv?.Stop(); return; }
+            if (Environment.TickCount64 - _lastDragEventTsAv < 400) return;
+            if (FloatScheduleScreenCapture.IsLeftButtonDown()) return;
+            EndDragAv();
+        });
+        _dragWatchdogTimerAv.Stop();
+        _dragWatchdogTimerAv.Start();
+    }
+
+
     // 【统一拖拽】收尾：释放标记 + 恢复 SizeToContent + 补 z-order + 保存位置 + 贴边评估。
     //   幂等：_dragActiveAv=false 时直接返回（Released 与 CaptureLost 可能先后触发）。
     private void EndDragAv()
     {
         if (!_dragActiveAv) return;
         _dragActiveAv = false;
+        _dragByTouchAv = false;
+        try { _dragWatchdogTimerAv?.Stop(); } catch { }
         DisarmDragCaptureGraceAv();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefreshAv = false;   // 【修复：拖动闪烁】恢复 z-order 刷新（紧随其后的 ApplyWindowLayer 会重设一次）
         try { _dragPointerAv?.Capture(null); } catch { }
@@ -2711,7 +2822,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             // 形变未收敛时不得恢复 Manual 尺寸模式：交给 EndJellySizingAv 统一还原，避免回弹途中尺寸跳变
             if (!_jellySizingAv && _window.SizeToContent != _preDragAvSizeMode) _window.SizeToContent = _preDragAvSizeMode;
-            _touchActivationBoostAv = false;   // 触摸拖动结束：撤销临时激活（随后的 ApplyWindowLayer 会还原 NOACTIVATE）
             try { ApplyWindowLayer(); } catch (Exception ex) { _logger.LogDebug(ex, "拖拽结束 ApplyWindowLayer 出错，忽略。"); }
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
             if (ResolveMaterialAv() == 3 && _window.IsVisible) _ = RefreshGlassBackdropAvAsync();
@@ -3381,7 +3491,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // WS_EX_NOACTIVATE 规则（对齐 ClassIsland：开启穿透时三件套一起置位）：
         //  - 穿透开启：永不激活（穿透窗口无需交互，且避免抢焦点/被系统提升 z-order）；
         //  - 穿透关闭：置底窗口永不激活（激活会被系统强制提升 z-order），置顶窗口允许正常激活交互。
-        if (through || (!_touchActivationBoostAv && _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost))
+        if (through || _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost)
             ex |= WS_EX_NOACTIVATE_AV;
         else
             ex &= ~WS_EX_NOACTIVATE_AV;
@@ -3398,6 +3508,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
             if (hwnd == IntPtr.Zero) return;
+            // 【Win32 原生触摸拖动】幂等挂接：触摸/笔的按下-移动-抬手全在窗口过程里处理，
+            //   不依赖 Avalonia 的指针捕获（不可激活窗口下系统会取消触摸流，永远等不到 Released）。
+            _nativeDragAv.Begin = BeginNativeDragAv;
+            _nativeDragAv.Move = MoveNativeDragAv;
+            _nativeDragAv.End = EndDragAv;
+            _nativeDragAv.CanStart = () => !_settings.FloatingScheduleClickThrough && !_hideAnimActiveAv;
+            _nativeDragAv.Attach(hwnd);
             int current = (int)(long)GetWindowLong(hwnd, GWL_EXSTYLE);
             int target = ComputeDesiredExStyleAv(current);
             // 注意：不要在此声明 WS_EX_LAYERED 的分层属性（SetLayeredWindowAttributes）——
