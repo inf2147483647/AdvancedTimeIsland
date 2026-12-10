@@ -16,6 +16,15 @@
 //   逐帧不做缩放，采样成本与现有抓屏路径同一量级。壁纸 / 填充模式 / 显示器布局变化时
 //   （最多 1 秒粒度）整批作废重建。
 //
+// 【优先用系统预渲染成品】单显示器时直接读 Windows 自己生成的
+//   <c>CachedFiles\CachedImage_{W}_{H}_POS*.jpg</c>（= 屏幕上实际显示的那一张，已按契合度缩放裁切好），
+//   1:1 贴上即可。只有拿不到成品（多屏 / 24H2 未生成 / 动态壁纸）才回退到上面的几何复算 ——
+//   "填充 + 图片比例与屏幕不同"时复算的裁切偏移在不同 Windows 版本上并不完全一致，是错位的主要来源。
+//
+// 【纯色桌面】壁纸路径为空或解不出图像（纯色背景、动态壁纸）时**不合成任何画布**，
+//   直接把桌面背景色填进目标矩形：纯色玻璃一次算完就恒定，配合 Generation 版本号，
+//   采样方可以彻底跳过后续重算（该层级本来就是静止的）。
+//
 // 只允许 System / Avalonia（与其余 Shared/FloatingSchedule/*.cs 同源编入主项目与子进程）。
 #if WINDOWS
 using System;
@@ -88,12 +97,20 @@ public static class FloatScheduleWallpaperSource
         public int Mode;
         public uint Background;      // COLORREF：0x00BBGGRR
         MonitorCanvas? _canvas;
+        bool _solid;                 // 纯色桌面（或壁纸解不出来）：不合成整屏画布，直接按背景色填充
 
         public bool Contains(int x, int y) => x >= X && x < X + W && y >= Y && y < Y + H;
 
-        public MonitorCanvas GetCanvas()
+        /// <summary>
+        /// 该区域的壁纸画面。返回 null 表示这里是**纯色**：调用方直接用 <see cref="Background"/> 填充，
+        /// 既不合成整屏画布，也不需要任何缩放 / 采样。
+        /// </summary>
+        public MonitorCanvas? GetCanvas()
         {
-            _canvas ??= Compose(this);
+            if (_canvas != null || _solid) return _canvas;
+            var img = LoadImage(Path);
+            if (img == null) { _solid = true; return null; }
+            _canvas = Compose(this, img);
             return _canvas;
         }
     }
@@ -112,6 +129,15 @@ public static class FloatScheduleWallpaperSource
     static long _nextCheckTick;
 
     /// <summary>
+    /// 桌面描述版本号：壁纸 / 填充方式 / 显示器布局每变一次 +1。
+    /// 采样方据此判断"壁纸没变、画面是静态的"，不必逐帧重算折射（纯色桌面同样适用）。
+    /// </summary>
+    public static int Generation { get; private set; }
+
+    /// <summary>刷新桌面描述（1 秒粒度：不变化时只有一次节拍比较）。采样方在"静止跳过"前调用它，壁纸变化才能被发现。</summary>
+    public static void Poll() => EnsureEntries();
+
+    /// <summary>
     /// 把屏幕矩形 (x,y,w,h) 的壁纸画面写进 dst（BGRA，stride = w*4，长度需 ≥ w*h*4）。
     /// 返回 false 表示连桌面都描述不出来（调用方应保持上一帧）。
     /// </summary>
@@ -123,11 +149,13 @@ public static class FloatScheduleWallpaperSource
 
         int stride = w * 4;
 
-        // 快路径：整个矩形落在同一块画布里（绝大多数情况）→ 逐行整块拷贝
+        // 快路径：整个矩形落在同一块壁纸区域里（绝大多数情况）→ 逐行整块拷贝
         foreach (var e in entries)
         {
             if (!e.Contains(x, y) || !e.Contains(x + w - 1, y + h - 1)) continue;
             var canvas = e.GetCanvas();
+            // 纯色桌面：整块填背景色即可 —— 不合成整屏画布、不做缩放，颜色改了 ≤1s 自动跟上
+            if (canvas == null) { FillBackground(dst, e.Background, w * h * 4); return true; }
             int ox = x - e.X, oy = y - e.Y;
             for (int row = 0; row < h; row++)
                 Buffer.BlockCopy(canvas.Bgra, ((oy + row) * canvas.Width + ox) * 4, dst, row * stride, stride);
@@ -152,7 +180,9 @@ public static class FloatScheduleWallpaperSource
                 }
                 if (canvas == null)
                 {
-                    dst[o] = 0; dst[o + 1] = 0; dst[o + 2] = 0; dst[o + 3] = 255;
+                    // 纯色区域用背景色（不是纯黑），否则跨屏接缝处会出现一条黑边
+                    if (current == null) { dst[o] = 0; dst[o + 1] = 0; dst[o + 2] = 0; dst[o + 3] = 255; }
+                    else { WriteColor(dst, o, current.Background); any = true; }
                     continue;
                 }
                 any = true;
@@ -187,6 +217,7 @@ public static class FloatScheduleWallpaperSource
             if (_entries != null && fresh.Count > 0 && signature == _signature) return _entries;
             _signature = signature;
             _entries = fresh;
+            Generation++;
             return _entries;
         }
     }
@@ -205,14 +236,16 @@ public static class FloatScheduleWallpaperSource
         if (!TryGetVirtualScreenBounds(out int vx, out int vy, out int vw, out int vh)) return result;
         string path = GetFallbackWallpaperPath();
         int mode = (int)GetFallbackPositionMode(out bool tile);
+        string cached = FindCachedRender(vw, vh);   // 有系统成品就优先用（与 COM 分支同理）
         result.Add(new Entry
         {
             X = vx, Y = vy, W = vw, H = vh,
-            Path = path,
-            Mode = tile ? (int)PositionMode.Tile : mode,
+            Path = cached.Length > 0 ? cached : path,
+            Mode = cached.Length > 0 ? (int)PositionMode.Stretch : (tile ? (int)PositionMode.Tile : mode),
             Background = GetFallbackBackgroundColor(),
         });
-        signature = "fallback|" + vx + "," + vy + "," + vw + "," + vh + "|" + mode + "|" + tile + "|" + path + "|" + FileStamp(path);
+        signature = "fallback|" + vx + "," + vy + "," + vw + "," + vh + "|" + mode + "|" + tile + "|" + path + "|" + FileStamp(path) +
+            "|cache=" + cached + "," + (cached.Length > 0 ? FileStamp(cached) : "");
         return result;
     }
 
@@ -267,6 +300,33 @@ public static class FloatScheduleWallpaperSource
                 sig.Append('|').Append(r.Left).Append(',').Append(r.Top).Append(',').Append(w).Append(',').Append(h)
                    .Append(',').Append(path).Append(',').Append(FileStamp(path));
             }
+
+            // 【单显示器优先用系统预渲染成品】见 FindCachedRender 的注释：那是 Windows 实际显示的
+            //   那一张（已按当前契合度缩放裁切到屏幕尺寸），1:1 贴上去能彻底避开"自行复算"的偏差
+            //   （填充 + 图片比例与屏幕不一致时的裁切偏移、DPI / EXIF / 缩放滤波差异等）。
+            if (entries.Count == 1)
+            {
+                string cached = FindCachedRender(entries[0].W, entries[0].H);
+                if (cached.Length > 0)
+                {
+                    entries[0].Path = cached;
+                    entries[0].Mode = (int)PositionMode.Stretch;   // 尺寸已等于屏幕，Stretch = 原样 1:1
+                }
+                sig.Append("|cache=").Append(cached).Append(',').Append(cached.Length > 0 ? FileStamp(cached) : "");
+            }
+            else
+            {
+                // 多显示器：按尺寸各取各的成品；同尺寸会撞名（无法区分是哪块屏），那种情况继续走几何复算
+                foreach (var e in entries)
+                {
+                    string cached = FindCachedRender(e.W, e.H);
+                    if (cached.Length == 0) continue;
+                    if (entries.Exists(o => !ReferenceEquals(o, e) && o.W == e.W && o.H == e.H)) continue;
+                    e.Path = cached;
+                    e.Mode = (int)PositionMode.Stretch;
+                    sig.Append("|cache=").Append(cached).Append(',').Append(FileStamp(cached));
+                }
+            }
             signature = sig.ToString();
             return entries.Count > 0;
         }
@@ -279,6 +339,36 @@ public static class FloatScheduleWallpaperSource
         {
             if (dw != null) { try { Marshal.ReleaseComObject(dw); } catch { } }
         }
+    }
+
+    /// <summary>
+    /// 找 Windows 自己预渲染的壁纸成品：<c>%APPDATA%\Microsoft\Windows\Themes\CachedFiles\CachedImage_{W}_{H}_POS*.jpg</c>。
+    /// 它就是系统**实际显示**的那一张（已按当前契合度缩放/裁切到该显示器的物理尺寸），
+    /// 因此直接 1:1 贴上去永远与真实桌面逐像素对齐，不需要我们再复算任何缩放规则。
+    /// 只在"缓存尺寸与该显示器完全一致"时采用（分辨率变了名字就变了，天然不会误用旧缓存）；
+    /// 取最新的一份以跟上换壁纸。找不到则返回空串，调用方回退到几何计算。
+    /// </summary>
+    static string FindCachedRender(int w, int h)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Microsoft", "Windows", "Themes", "CachedFiles");
+            if (!Directory.Exists(dir)) return "";
+            string best = "";
+            DateTime bestTime = DateTime.MinValue;
+            foreach (var file in Directory.EnumerateFiles(dir, "CachedImage_*.jpg"))
+            {
+                var parts = Path.GetFileNameWithoutExtension(file).Split('_');
+                if (parts.Length < 4) continue;
+                if (!int.TryParse(parts[1], out int cw) || !int.TryParse(parts[2], out int ch)) continue;
+                if (cw != w || ch != h) continue;
+                var t = File.GetLastWriteTimeUtc(file);
+                if (t > bestTime) { bestTime = t; best = file; }
+            }
+            return best;
+        }
+        catch { return ""; }
     }
 
     /// <summary>壁纸文件的时间戳（用于发现"换壁纸"）；取不到时用空串（此时只靠路径变化判定）。</summary>
@@ -357,7 +447,7 @@ public static class FloatScheduleWallpaperSource
 
     // ==================================== 画布合成（一次性） ====================================
 
-    static MonitorCanvas Compose(Entry e)
+    static MonitorCanvas Compose(Entry e, SourceImage img)
     {
         var canvas = new MonitorCanvas
         {
@@ -365,9 +455,6 @@ public static class FloatScheduleWallpaperSource
             Bgra = new byte[e.W * e.H * 4],
         };
         FillBackground(canvas.Bgra, e.Background, canvas.Bgra.Length);
-
-        var img = LoadImage(e.Path);
-        if (img == null) return canvas;
 
         switch ((PositionMode)e.Mode)
         {
@@ -413,6 +500,15 @@ public static class FloatScheduleWallpaperSource
         {
             bgra[i] = b; bgra[i + 1] = g; bgra[i + 2] = r; bgra[i + 3] = 255;
         }
+    }
+
+    /// <summary>把单个像素写成 COLORREF 颜色（BGRA，不透明）。</summary>
+    static void WriteColor(byte[] bgra, int offset, uint colorRef)
+    {
+        bgra[offset] = (byte)(colorRef >> 16);
+        bgra[offset + 1] = (byte)((colorRef >> 8) & 0xFF);
+        bgra[offset + 2] = (byte)(colorRef & 0xFF);
+        bgra[offset + 3] = 255;
     }
 
     /// <summary>把整张图按双线性缩放画到画布上的 (x0,y0,dw,dh) 矩形（超出画布的部分自动裁剪）。</summary>
@@ -498,6 +594,10 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 /// <summary>非 Windows 平台的空实现（壁纸折射源仅 Windows 可用）。</summary>
 public static class FloatScheduleWallpaperSource
 {
+    public static int Generation => 0;
+
+    public static void Poll() { }
+
     public static bool TryFillRegion(int x, int y, int w, int h, byte[] dst) => false;
 }
 #endif
