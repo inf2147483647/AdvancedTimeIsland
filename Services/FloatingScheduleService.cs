@@ -247,6 +247,14 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //  取指针真实屏幕像素位置（该值与窗口自身位置无关，见 PointerMoved 推导），位移 = 当前屏幕位 - 按下屏幕位，
     //  叠加到按下时的窗口位置即得新位置。全程以"按下瞬间"为基准做绝对位移，避免增量累加漂移与 DPI 反馈回环。
     private bool _dragActiveAv;
+    /// <summary>
+    /// 触摸拖动期间临时允许激活（= 去掉 WS_EX_NOACTIVATE）。非置顶层常态不可激活，
+    /// 而系统不把连续触摸指针流交给不可激活窗口 → "手指按下完全拖不动、鼠标却正常"。
+    /// 松手后由 ApplyWindowLayer → ApplyExStylesAv 还原。
+    /// </summary>
+    private bool _touchActivationBoostAv;
+    /// <summary>上一次应用过的层级（识别"进出桌面系层级"，切换时重置液态玻璃抓屏后端）。</summary>
+    private int _glassLayerAppliedAv = -1;
     private IPointer? _dragPointerAv;
     private PixelPoint _dragStartScreenPxAv;    // 按下瞬间指针的屏幕物理像素位置
     private PixelPoint _dragStartWindowPxAv;    // 按下瞬间窗口位置（物理像素）
@@ -1895,6 +1903,15 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //  拖拽结束（EndDragAv）会先置 false 再调用本方法恢复 z-order，故拖动暂停重设安全无副作用。
             if (_suppressTopmostRefreshAv) return;
             var layer = _settings.FloatingScheduleWindowLayer;
+            // 【进出桌面系层级必须重置抓屏后端】SetParent（壁纸层还有 0x052C 重构桌面窗口树）会让
+            //   Desktop Duplication 会话静默失效：不抛异常、也不再产出新合成帧 → 回到普通窗口后
+            //   玻璃永远停在旧画面上（"从嵌入状态恢复后抓屏瘫痪"）。
+            if (_glassLayerAppliedAv != (int)layer)
+            {
+                bool crossedDesktop = _glassLayerAppliedAv >= 2 || (int)layer >= 2;
+                _glassLayerAppliedAv = (int)layer;
+                if (crossedDesktop) _glassAv.RequestBackendReset();
+            }
             EnsureDesktopHostWatchdogAv(layer);
 #if WINDOWS
             try
@@ -2353,6 +2370,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // 已有拖拽进行中（另一指针正在拖）→ 忽略多指/多设备的第二触点，避免争抢位置。
         if (_dragActiveAv) return;
         DisarmDragCaptureGraceAv();
+        // 【触摸/笔】非置顶层常态带 WS_EX_NOACTIVATE：先临时放开激活，否则系统不会把连续触摸流交给本窗口
+        if (isTouchOrPen && _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost)
+        {
+            _touchActivationBoostAv = true;
+            ApplyExStylesAv();
+        }
 
         try
         {
@@ -2688,6 +2711,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             // 形变未收敛时不得恢复 Manual 尺寸模式：交给 EndJellySizingAv 统一还原，避免回弹途中尺寸跳变
             if (!_jellySizingAv && _window.SizeToContent != _preDragAvSizeMode) _window.SizeToContent = _preDragAvSizeMode;
+            _touchActivationBoostAv = false;   // 触摸拖动结束：撤销临时激活（随后的 ApplyWindowLayer 会还原 NOACTIVATE）
             try { ApplyWindowLayer(); } catch (Exception ex) { _logger.LogDebug(ex, "拖拽结束 ApplyWindowLayer 出错，忽略。"); }
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
             if (ResolveMaterialAv() == 3 && _window.IsVisible) _ = RefreshGlassBackdropAvAsync();
@@ -3237,10 +3261,14 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             try
             {
-                if (!want && _glassAv.IsCaptureExclusionActive) return;
+                var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                // 【嵌入桌面 / 壁纸层不需要"防自采"】这两种层级的折射源是壁纸位图，根本不会把自己拍进来，
+                //   所以采样期不需要任何捕获排除。此时即使防截图关闭，也必须归还历史排除 ——
+                //   否则用户明明关了防截图，窗口却依然截不到（排除被采样期"持有着"而没人释放）。
+                bool embedded = hwnd != IntPtr.Zero && FloatScheduleDesktopHost.IsAttached(hwnd);
+                if (!want && !embedded && _glassAv.IsCaptureExclusionActive) return;
                 // 先归还液态玻璃采样期间的临时排除，再按用户设置写亲和性。
                 _glassAv.ReleaseCaptureExclusion();
-                var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
                 if (hwnd != IntPtr.Zero)
                 {
                     UpdateLayeredStyleAv();
@@ -3353,7 +3381,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // WS_EX_NOACTIVATE 规则（对齐 ClassIsland：开启穿透时三件套一起置位）：
         //  - 穿透开启：永不激活（穿透窗口无需交互，且避免抢焦点/被系统提升 z-order）；
         //  - 穿透关闭：置底窗口永不激活（激活会被系统强制提升 z-order），置顶窗口允许正常激活交互。
-        if (through || _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost)
+        if (through || (!_touchActivationBoostAv && _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost))
             ex |= WS_EX_NOACTIVATE_AV;
         else
             ex &= ~WS_EX_NOACTIVATE_AV;

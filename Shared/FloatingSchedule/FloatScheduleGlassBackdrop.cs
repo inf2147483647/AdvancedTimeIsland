@@ -100,6 +100,8 @@ public sealed class FloatScheduleGlassBackdrop
     {
         _brush = null;
         _layer = null;
+        // 桌面层：作废"静止画面签名"，下次采样必须重新折射一次（显示出来后尺寸/位置可能已变）
+        _wallpaperGeneration = -1;
         lock (_frameLock)
         {
             // 未提交的帧直接回收给采样线程复用（尺寸不符时 EnsureBuffers 会自行丢弃）
@@ -227,6 +229,13 @@ public sealed class FloatScheduleGlassBackdrop
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx, out bool idle)
     {
         idle = false;
+        // 层级切换后丢弃失效的桌面复制会话（见 RequestBackendReset；_dda 归本线程独占）
+        if (Interlocked.Exchange(ref _backendResetPending, 0) != 0)
+        {
+            _dda?.Dispose();
+            _dda = null;
+            _ddaRetryTick = 0;
+        }
         // 【以窗口矩形的真实尺寸为准】缓存尺寸可能滞后于 SizeToContent 的尺寸变化（隐藏期间内容变了）。
         //   这里绝不"尺寸不一致就拒帧"——那样会形成永久死循环（拒帧 → 不提交 → 采样参数永不更新 →
         //   永远抓不到帧，表现为恢复显示后玻璃整块丢折射）。宽高不一致最多让位图被轻微拉伸，肉眼不可见。
@@ -363,9 +372,27 @@ public sealed class FloatScheduleGlassBackdrop
         // 已排除出捕获的窗口在变成桌面子窗口后该亲和性已经失效；顺手归还，别让截图/录屏永远拍不到它
         if (IsCaptureExclusionActive) ReleaseCaptureExclusion();
 
+        // 【自校准】必须放在"静止跳过"之前：偏移是"偶发"的（某一帧用错了矩形/映射被烘焙后，
+        //   参数再没变化就永远不重采），只能靠周期性拿真实屏幕反推一次。
+        CalibrateIfNeeded(ox, oy, w, h);
+
+        // 【静止内容不重算】桌面层之下永远只有壁纸（纯色桌面就是一块纯色），只要
+        //   "壁纸版本 + 卡片矩形 + 圆角"没变，折射结果与上一帧逐像素相同 —— 直接保持上一帧，
+        //   连行拷贝和折射都省掉。采样线程因此在该层级基本空转，CPU 比抓屏路线低一个量级。
+        //   Poll 负责 1 秒粒度地发现"换了壁纸 / 换了填充方式 / 改了显示器布局"，此时版本号会 +1。
+        FloatScheduleWallpaperSource.Poll();
+        int generation = FloatScheduleWallpaperSource.Generation;
+        if (generation == _wallpaperGeneration && ox == _wallpaperX && oy == _wallpaperY &&
+            w == _wallpaperW && h == _wallpaperH && Math.Abs(cornerPx - _wallpaperCorner) < 0.01)
+        {
+            LastRejectReason = "桌面层模式：壁纸与窗口均未变化，保持上一帧";
+            return false;
+        }
+
         ComputeSamplingRect(ox, oy, w, h, out int padL, out int padT, out int capW, out int capH);
         EnsureBuffers(capW, capH);
-        if (!FloatScheduleWallpaperSource.TryFillRegion(ox - padL, oy - padT, capW, capH, _capBuf!))
+        if (!FloatScheduleWallpaperSource.TryFillRegion(
+                ox - padL + _alignDx, oy - padT + _alignDy, capW, capH, _capBuf!))
         {
             LastRejectReason = "桌面层模式：读不到桌面壁纸位图，保持上一帧";
             return false;
@@ -374,8 +401,129 @@ public sealed class FloatScheduleGlassBackdrop
         FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, capW, capH, cornerPx,
             padL, padT, w, h, true, transparentCenter: true);
         PublishFrame(capW, capH, padL, padT, w, h);
+        _wallpaperGeneration = generation;
+        _wallpaperX = ox; _wallpaperY = oy; _wallpaperW = w; _wallpaperH = h;
+        _wallpaperCorner = cornerPx;
         return true;
     }
+
+    /// <summary>
+    /// 壁纸画布与真实桌面的像素偏移自校准（只在桌面系层级用）。
+    /// 偶发偏移的成因是"某一帧带着错误的窗口矩形/映射被烘焙进去"，而静止跳过让参数不再变化 →
+    /// 一错就错到重新切层为止。这里每 3 秒用**卡片外一圈真实屏幕像素**反推一次映射：
+    /// 卡片范围内拍到的是我们自己，必须跳过；圈外是纯桌面，足够比对。
+    /// 找到一致的平移偏差就记下来（采样时补偿）并强制重采一次。
+    /// </summary>
+    void CalibrateIfNeeded(int ox, int oy, int w, int h)
+    {
+        long now = Environment.TickCount64;
+        if (now < _nextAlignCheckTick) return;
+        _nextAlignCheckTick = now + 3000;
+
+        const int ring = 48;
+        int px = ox - ring, py = oy - ring;
+        int pw = w + ring * 2, ph = h + ring * 2;
+        if (pw <= 0 || ph <= 0) return;
+        // 圈内必须完整落在屏幕里，否则比对区域本身就不完整
+        if (!FloatScheduleScreenCapture.IsRegionFullyOnScreen(px, py, pw, ph)) return;
+
+        if (_calScreen == null || _calScreen.Length < pw * ph * 4)
+        {
+            _calScreen = new byte[pw * ph * 4];
+            _calWall = new byte[pw * ph * 4];
+        }
+        if (!FloatScheduleWallpaperSource.TryFillRegion(px, py, pw, ph, _calWall!)) return;
+        // 圈外是纯桌面；圈内拍到的是我们自己（含上一帧玻璃），只取环带
+        if (!FloatScheduleScreenCapture.TryCaptureScreenRegion(_session, px, py, pw, ph, _calScreen!)) return;
+
+        int bestDx = 0, bestDy = 0;
+        long baseHits = 0, bestHits = 0, samples = 1;
+        const int maxShift = 40, tol = 6;
+
+        // 两阶段搜索（先纵后横）代替 65x65 全量：全量一圈约 1000 万次比较，这里降到百万级
+        samples = CountRingHits(0, 0, pw, ph, ring, w, h, tol, out baseHits);
+        bestDy = FindBestShift(pw, ph, ring, w, h, tol, true, 0, maxShift, out long dyHits);
+        bestDx = FindBestShift(pw, ph, ring, w, h, tol, false, bestDy, maxShift, out long dxHits);
+        bestHits = Math.Max(dyHits, dxHits);
+
+        // 样本太少（圈外几乎全被窗口盖住）或匹配率太低：不做任何结论，避免把噪音当偏移
+        if (samples < 200 || bestHits * 100 / samples < 25) return;
+        if (bestDx == _alignDx && bestDy == _alignDy) return;
+
+        _alignDx = bestDx;
+        _alignDy = bestDy;
+        // 强制下一帧重采（静止签名作废），让修正立即生效
+        _wallpaperGeneration = -1;
+        LastRejectReason = $"桌面层模式：自校准修正偏移 ({_alignDx},{_alignDy})";
+    }
+
+    /// <summary>统计"画布平移 (dx,dy) 后与真实屏幕在环带上逐像素相符"的数量。</summary>
+    long CountRingHits(int dx, int dy, int pw, int ph, int ring, int w, int h, int tol, out long hits)
+    {
+        long n = 0;
+        hits = 0;
+        for (int y = 0; y < ph; y += 4)
+        {
+            if (y > ring - 4 && y < ring + h + 4) continue;   // 卡片范围内拍到的是我们自己
+            for (int x = 0; x < pw; x += 4)
+            {
+                if (x > ring - 4 && x < ring + w + 4) continue;
+                int sx = x + dx, sy = y + dy;
+                if (sx < 0 || sx >= pw || sy < 0 || sy >= ph) continue;
+                int i = (y * pw + x) * 4, j = (sy * pw + sx) * 4;
+                n++;
+                if (Math.Abs(_calWall![j] - _calScreen![i]) <= tol &&
+                    Math.Abs(_calWall[j + 1] - _calScreen[i + 1]) <= tol &&
+                    Math.Abs(_calWall[j + 2] - _calScreen[i + 2]) <= tol) hits++;
+            }
+        }
+        return n;
+    }
+
+    /// <summary>沿单一轴搜索最佳平移量（另一轴固定为 <paramref name="fixedOther"/>）。</summary>
+    int FindBestShift(int pw, int ph, int ring, int w, int h, int tol, bool vertical, int fixedOther,
+        int maxShift, out long bestHits)
+    {
+        int best = 0;
+        bestHits = 0;
+        for (int d = -maxShift; d <= maxShift; d++)
+        {
+            long hits;
+            if (vertical) CountRingHits(fixedOther, d, pw, ph, ring, w, h, tol, out hits);
+            else CountRingHits(d, fixedOther, pw, ph, ring, w, h, tol, out hits);
+            if (hits > bestHits) { bestHits = hits; best = d; }
+        }
+        return best;
+    }
+
+    // 壁纸画布与真实桌面的固定偏移补偿（自校准得出；重新切层时清零）
+    int _alignDx, _alignDy;
+    long _nextAlignCheckTick;
+    byte[]? _calScreen, _calWall;
+
+    /// <summary>
+    /// 【UI 线程】层级切换（尤其进出桌面系层级）后重置抓屏后端。
+    /// 为什么必须做：桌面系层级期间窗口被 SetParent 成桌面子窗口（壁纸层还会发 0x052C 重构桌面窗口树），
+    /// 回到顶层后 **DDA（Desktop Duplication）会话会静默失效**：不抛异常、也不再有"新合成帧"，
+    /// 采样于是永远走 idle 早退 → 背景冻结在旧的壁纸/折射画面上，也就是"抓屏瘫痪"。
+    /// 这里只置标记 + 作废旧帧；真正的清理（丢 DDA 会话，它归采样线程独占）在采样线程上下次采样时执行。
+    /// </summary>
+    public void RequestBackendReset()
+    {
+        InvalidateContent();
+        ReleaseCaptureExclusion();
+        // 重新切层时把自校准结果清零：偏移是在"上一次层级/显示器状态"下测出来的，不能带进新状态
+        _alignDx = _alignDy = 0;
+        _nextAlignCheckTick = 0;
+        Interlocked.Exchange(ref _backendResetPending, 1);
+    }
+
+    int _backendResetPending;
+
+    /// <summary>桌面层"静止画面"签名：版本号来自 FloatScheduleWallpaperSource（壁纸/布局变化时 +1）</summary>
+    int _wallpaperGeneration = -1;
+    int _wallpaperX, _wallpaperY, _wallpaperW, _wallpaperH;
+    double _wallpaperCorner = -1;
 
     // 采样线程独占的缓冲：按尺寸缓存复用；折射输出优先从 UI 归还的 _spare 取，避免每帧 new。
     void EnsureBuffers(int w, int h)

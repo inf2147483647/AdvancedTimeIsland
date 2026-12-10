@@ -1438,6 +1438,7 @@ internal sealed class FloatScheduleChildWindow : Window
     // ===================== 层级（置顶/置底 + 竞争防护，对齐 ApplyWindowLayer） =====================
 
     bool _suppressTopmostRefresh;
+    int _glassLayerApplied = -1;   // 上一次应用过的层级（用于识别"进出桌面系层级"并重置抓屏后端）
     long _lastOpportunisticPushTick;
     bool _bottomContentionYielded;
     readonly Queue<long> _opportunisticPushTicks = new();
@@ -1450,6 +1451,14 @@ internal sealed class FloatScheduleChildWindow : Window
         if (_suppressTopmostRefresh) return;
         var hwnd = Hwnd;
         if (hwnd == IntPtr.Zero) { try { Topmost = _snap.Layer == 1; } catch { } return; }
+        // 【进出桌面系层级必须重置抓屏后端】SetParent（以及壁纸层的 0x052C）会让桌面复制会话静默失效：
+        //   不抛异常、也不再产出新合成帧 → 回到普通窗口后玻璃永远停在旧画面上（"抓屏瘫痪"）。
+        if (_glassLayerApplied != _snap.Layer)
+        {
+            bool crossedDesktop = _glassLayerApplied >= 2 || _snap.Layer >= 2;
+            _glassLayerApplied = _snap.Layer;
+            if (crossedDesktop) _glass.RequestBackendReset();
+        }
         try
         {
             ApplyExStylesSafe();
@@ -1595,7 +1604,8 @@ internal sealed class FloatScheduleChildWindow : Window
         try
         {
             int current = (int)(long)FloatScheduleNative.GetWindowLong(hwnd, FloatScheduleNative.GWL_EXSTYLE);
-            int target = FloatScheduleNative.ComputeDesiredExStyle(current, _snap.ClickThrough, _snap.PreventCapture, _snap.Layer,
+            int target = FloatScheduleNative.ComputeDesiredExStyle(current, _snap.ClickThrough, _snap.PreventCapture,
+                _touchActivationBoost ? 1 : _snap.Layer,
                 FloatScheduleMaterialApplier.SupportsSystemBackdrop(_snap.Material)
                 && FloatScheduleNativeBackdrop.SupportsThisSystem
                 && !(FloatScheduleMaterialApplier.PrefersNativeCompositionMaterial(_snap.Material)
@@ -1606,6 +1616,13 @@ internal sealed class FloatScheduleChildWindow : Window
     }
 
     bool _lastAppliedClickThrough;
+
+    /// <summary>
+    /// 触摸拖动期间临时允许激活（= 去掉 WS_EX_NOACTIVATE）。非置顶层为了不抢焦点/不被系统提升 z 序，
+    /// 常态是**不可激活**的，而系统不给不可激活窗口连续触摸指针流（首触点后就把流交给桌面/可激活目标），
+    /// 表现为"手指按下去完全拖不动、鼠标却正常"。松手后由 ApplyWindowLayer → ApplyExStylesSafe 还原。
+    /// </summary>
+    bool _touchActivationBoost;
     void ApplyClickThrough(bool force = false)
     {
         var hwnd = Hwnd;
@@ -1635,8 +1652,10 @@ internal sealed class FloatScheduleChildWindow : Window
         if (hwnd == IntPtr.Zero) return;
         try
         {
-            // 方案2 采样期间玻璃会持续持有"排除捕获"；用户防截图关闭时不要去抢它（否则会周期性闪黑）。
-            if (!_snap.PreventCapture && _glass.IsCaptureExclusionActive) return;
+            // 【嵌入桌面 / 壁纸层不需要"防自采"】折射源是壁纸位图，不会拍到自己，采样期不需要捕获排除。
+            //   此时即使防截图关闭也要归还历史排除，否则用户关了防截图却依然截不到窗口。
+            bool embedded = FloatScheduleDesktopHost.IsAttached(hwnd);
+            if (!_snap.PreventCapture && !embedded && _glass.IsCaptureExclusionActive) return;
             // 先归还液态玻璃采样期间的临时排除，再按用户设置写亲和性（避免把用户新开的"防截图"覆盖掉）。
             _glass.ReleaseCaptureExclusion();
             // 捕获亲和性：方案2 采样期间临时排除自身（不支持截图）；方案1 不排除（支持截图）。
@@ -1737,6 +1756,12 @@ internal sealed class FloatScheduleChildWindow : Window
         if (!isMouseLeft && !isTouchOrPen) return;
         if (_dragActive) return;
         DisarmDragCaptureGrace();
+        // 【触摸/笔】非置顶层常态带 WS_EX_NOACTIVATE：先临时放开激活，否则系统不会把连续触摸流交给本窗口
+        if (isTouchOrPen && _snap.Layer != 1)
+        {
+            _touchActivationBoost = true;
+            ApplyExStylesSafe();
+        }
         try
         {
             // 【按下瞬间】先唤醒渲染帧保温：让紧随其后的 SizeToContent 切换、布局与重绘落在同一合成帧。
@@ -2073,6 +2098,7 @@ internal sealed class FloatScheduleChildWindow : Window
             // 拖动结束：把"过渡动画基准位"同步成用户实际放置位，
             // 避免它长期停留在"上一次隐藏/显示过渡前"的旧位置（见 CancelHideShow 的根因说明）。
             _hideAnimBasePos = _jellySizing ? _jellyAnchorPx : Position;
+            _touchActivationBoost = false;   // 触摸拖动结束：撤销临时激活（随后 ApplyWindowLayer 会还原 NOACTIVATE）
             ApplyWindowLayer();
             // 立即按最终位置重抓一帧（不占 UI 线程：抓帧 + 折射都在后台）；避免松手瞬间残留旧位置背景。
             if (_snap.Material == 3 && EffectiveVisible) _ = RefreshGlassBackdropAsync();
