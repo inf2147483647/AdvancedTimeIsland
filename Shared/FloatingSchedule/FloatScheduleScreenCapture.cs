@@ -79,6 +79,11 @@ public static class FloatScheduleScreenCapture
     [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
+    // 【DPI 150% 命中】GetCursorPos 在"非 per-monitor DPI 感知"的进程里返回的是按系统 DPI 虚拟化过的
+    //   逻辑坐标（150% 下 = 物理/1.5），而窗口 Position / GetWindowRect 都是物理像素 → 位移被缩小 1.5 倍，
+    //   表现为拖动严重滞后/瞬移。GetPhysicalCursorPos 恒定返回物理像素，与 DPI 感知模式无关。
+    [DllImport("user32.dll")] static extern bool GetPhysicalCursorPos(out POINT pt);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
@@ -182,15 +187,29 @@ public static class FloatScheduleScreenCapture
         try { return GetSystemMetrics(SM_REMOTESESSION) != 0; } catch { return false; }
     }
 
-    /// <summary>系统光标位置（屏幕物理像素）。非 Windows 返回 false —— 调用方据此不画指针效果。</summary>
+    /// <summary>
+    /// 系统光标位置（**屏幕物理像素**）。非 Windows 返回 false —— 调用方据此不画指针效果。
+    /// 优先用 <c>GetPhysicalCursorPos</c>：它不受调用进程 DPI 感知模式影响，
+    /// 在 150% 缩放下与窗口 Position / GetWindowRect 保持同一坐标系（GetCursorPos 可能已被虚拟化）。
+    /// </summary>
     public static bool TryGetCursorPosition(out int x, out int y)
     {
         x = y = 0;
         if (!OperatingSystem.IsWindows()) return false;
-        if (!GetCursorPos(out POINT pt)) return false;
-        x = pt.X;
-        y = pt.Y;
-        return true;
+        if (GetPhysicalCursorPos(out POINT pt) || GetCursorPos(out pt))
+        {
+            x = pt.X;
+            y = pt.Y;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>窗口 DPI（96 的倍数 = 该窗口所在显示器的缩放百分比）。取不到返回 0。</summary>
+    public static uint TryGetWindowDpi(IntPtr hwnd)
+    {
+        if (!OperatingSystem.IsWindows() || hwnd == IntPtr.Zero) return 0;
+        try { return GetDpiForWindow(hwnd); } catch { return 0; }
     }
 
     /// <summary>鼠标左键当前是否按下（异步键盘状态，不需要窗口有焦点）。非 Windows 恒为 false。</summary>
