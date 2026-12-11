@@ -135,7 +135,7 @@ public sealed class HostWindowGuardService : IHostedService
     {
         try
         {
-            if (_settings.FloatingScheduleProtectHostWindow && !_allowHostClose)
+            if (_settings.EnableExperimentalFeatures && _settings.FloatingScheduleProtectHostWindow && !_allowHostClose)
             {
                 // 用户点标题栏关闭按钮 / Alt+F4 走 SC_CLOSE：放行，并给系统随后自己发出的 WM_CLOSE
                 // 开一个短窗口（DefWindowProc 处理 SC_CLOSE 时会再发一次 WM_CLOSE）。
@@ -168,7 +168,7 @@ public sealed class HostWindowGuardService : IHostedService
 #if WINDOWS
         try
         {
-            if (!_settings.FloatingScheduleProtectHostWindow)
+            if (!_settings.EnableExperimentalFeatures || !_settings.FloatingScheduleProtectHostWindow)
             {
                 _guard = null;
                 _boundHandle = IntPtr.Zero;

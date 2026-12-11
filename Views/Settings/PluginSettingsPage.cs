@@ -1223,7 +1223,7 @@ public class PluginSettingsPage : UserControl
             s => s.FloatingScheduleAntiIntercept, (s, v) => s.FloatingScheduleAntiIntercept = v);
 
         // 原「宿主保护 → 保护宿主窗口（对抗拦截）」，与悬浮窗的「对抗拦截」互不影响；提交后立即生效
-        AddFeature("宿主对抗拦截", "默认关闭，更改后立刻生效，无需重启。开启后无视部分弹窗拦截对宿主窗口的拦截手段，请遵守学校规定，谨慎开启。",
+        AddFeature("宿主对抗拦截", "默认关闭，更改后立刻生效，无需重启。需先开启“实验性功能”。开启后无视部分弹窗拦截对宿主窗口的拦截手段，请遵守学校规定，谨慎开启。",
             s => s.FloatingScheduleProtectHostWindow, (s, v) => s.FloatingScheduleProtectHostWindow = v);
 
         // 帧率折线图及其分析页面是否注册，默认关闭；开启需集控验证；采集依赖「实验性功能」
