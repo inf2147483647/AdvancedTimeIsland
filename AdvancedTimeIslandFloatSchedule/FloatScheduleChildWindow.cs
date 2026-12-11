@@ -411,6 +411,7 @@ internal sealed class FloatScheduleChildWindow : Window
     void ApplyDragWindowPos(long session, PixelPoint target)
     {
         if (session != _glassFrameSyncSession) return;
+        TouchDragProbe.Log("child", "drag_apply", "vsync pos=" + target.X + "," + target.Y + " jelly=" + _jellySizing);   // 【临时插桩】
         try
         {
             // 形变中位置 = 锚点 + 中心补偿，不能直接写目标位（否则窗口会"长大而右下漂移"）
@@ -423,6 +424,7 @@ internal sealed class FloatScheduleChildWindow : Window
     // 应用一帧拖动（**渲染帧同步关闭时的直接提交路径**）：位置 → 采样换图。
     void ApplyDragFrame(PixelPoint target)
     {
+        TouchDragProbe.Log("child", "drag_apply", "direct pos=" + target.X + "," + target.Y + " jelly=" + _jellySizing);   // 【临时插桩】
         if (_jellySizing) ApplyJellyFrame(target);   // 形变与窗口位置/尺寸同帧提交（见 SampleJellyDrag 注释）
         else Position = target;
         if (_glassCommitPending)
@@ -678,6 +680,46 @@ internal sealed class FloatScheduleChildWindow : Window
         ReattachTopmostRefresh();
         ScheduleEdgeEval();
         PingRenderKeepAlive();   // 显示：画面刚变化，唤醒按需渲染保温
+        // 【临时插桩 touch-drag】WndProc 探针 + 窗口级 Avalonia 输入探针（诊断后删除）
+        try
+        {
+            TouchDragProbe.InstallWndProcHook(hwnd, "child");
+            InstallAvaloniaInputProbe();
+            TouchDragProbe.Log("child", "info", "opened " + TouchDragProbe.DescribeWindow(hwnd) +
+                " clickthrough=" + _snap.ClickThrough + " layer=" + _snap.Layer);
+        }
+        catch { }
+    }
+
+    // 【临时插桩 touch-drag】窗口级输入探针：tunnel+bubble 双路记录所有到达本窗口的指针事件
+    // （handledEventsToo=true，被子控件吞掉的也能看到）。诊断后删除。
+    void InstallAvaloniaInputProbe()
+    {
+        void Hook(Avalonia.Interactivity.RoutedEvent evt, string key)
+        {
+            AddHandler(evt, new EventHandler<Avalonia.Interactivity.RoutedEventArgs>((_, e) =>
+            {
+                string type = "?", src = "?", pt = "";
+                if (e is PointerEventArgs pe)
+                {
+                    type = pe.Pointer.Type.ToString();
+                    src = pe.Source?.GetType().Name ?? "?";
+                    if (type == "Mouse" && key == "av_move_w") return;   // 鼠标悬停移动不记，防刷屏
+                    pt = pe.GetPosition(this).ToString();
+                }
+                else if (e is PointerCaptureLostEventArgs cl)
+                {
+                    type = cl.Pointer.Type.ToString();
+                    src = cl.Source?.GetType().Name ?? "?";
+                }
+                TouchDragProbe.Log("child", key, "type=" + type + " src=" + src + " handled=" + e.Handled + " " + pt);
+            }), Avalonia.Interactivity.RoutingStrategies.Tunnel | Avalonia.Interactivity.RoutingStrategies.Bubble,
+               handledEventsToo: true);
+        }
+        Hook(InputElement.PointerPressedEvent, "av_press");
+        Hook(InputElement.PointerMovedEvent, "av_move_w");
+        Hook(InputElement.PointerReleasedEvent, "av_release");
+        Hook(InputElement.PointerCaptureLostEvent, "av_caplost");
     }
 
     // ===================== 管道消息 =====================
@@ -1769,6 +1811,8 @@ internal sealed class FloatScheduleChildWindow : Window
             _dragThrottleMs = FloatScheduleDisplayRefresh.GetDragThrottleMs(Hwnd);
             _dragScreenBounds = null;
             _dragStartScreenPx = new PixelPoint(screenX, screenY);
+            TouchDragProbe.Log("child", "drag_begin", "anchor=" + screenX + "," + screenY + " vsync=" + IsGlassVSyncActive() +
+                " jelly=" + (_snap.JellyEnabled) + " " + TouchDragProbe.DescribeWindow(Hwnd));   // 【临时插桩】
             ResetJellyForDrag();
             BeginJellySizing();
             _dragStartWindowPx = FloatScheduleNative.TryGetWindowTopLeft(Hwnd, out var tl) ? tl : Position;
@@ -1803,14 +1847,16 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (_snap.ClickThrough) return;
+        if (_snap.ClickThrough) { TouchDragProbe.Log("child", "drag_skip", "press clickthrough"); return; }   // 【临时插桩】
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
-        if (_hideAnimActive) return;
+        if (_hideAnimActive) { TouchDragProbe.Log("child", "drag_skip", "press hideAnim"); return; }           // 【临时插桩】
         var point = e.GetCurrentPoint(_card);
         bool isMouseLeft = e.Pointer.Type == PointerType.Mouse && point.Properties.IsLeftButtonPressed;
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
-        if (!isMouseLeft && !isTouchOrPen) return;
+        if (!isMouseLeft && !isTouchOrPen)
+        { TouchDragProbe.Log("child", "drag_skip", "press type=" + e.Pointer.Type + " lbtn=" + point.Properties.IsLeftButtonPressed); return; }   // 【临时插桩】
         // 上一次拖动没收到抬手时先干净收尾，再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点瞬移。
+        TouchDragProbe.Log("child", "drag_press", "type=" + e.Pointer.Type + " wasActive=" + _dragActive);   // 【临时插桩】
         if (_dragActive) EndDrag();
         DisarmDragCaptureGrace();
         // 锚点取 Avalonia 的 PointToScreen（物理像素）：不碰 GetCursorPos（150% 缩放下可能被 DPI 虚拟化，
@@ -1818,7 +1864,7 @@ internal sealed class FloatScheduleChildWindow : Window
         var avPt = this.PointToScreen(e.GetPosition(this));
         int pcx = avPt.X, pcy = avPt.Y;
         BeginDrag(pcx, pcy);
-        if (!_dragActive) return;
+        if (!_dragActive) { TouchDragProbe.Log("child", "drag_skip", "begin failed"); return; }               // 【临时插桩】
         _dragPointer = e.Pointer;
         try { e.Pointer.Capture(_card); } catch { }
         try { e.Handled = true; } catch { }
@@ -1826,6 +1872,10 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerMoved(object? sender, PointerEventArgs e)
     {
+        // 【临时插桩】记录到达本处理器的每一个移动事件（含被早退过滤的），判断触摸流是否进入拖动
+        if (_dragActive || e.Pointer.Type == PointerType.Touch)
+            TouchDragProbe.Log("child", "av_move", "type=" + e.Pointer.Type + " active=" + _dragActive +
+                " same=" + (e.Pointer == _dragPointer));
         if (!_dragActive || _dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
         // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
@@ -1872,6 +1922,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        TouchDragProbe.Log("child", "av_release", "type=" + e.Pointer.Type + " active=" + _dragActive);   // 【临时插桩】
         if (_dragPointer == null) return;
         if (_dragActive && ReferenceEquals(e.Pointer, _dragPointer))
         {
@@ -1882,6 +1933,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
+        TouchDragProbe.Log("child", "av_caplost", "type=" + e.Pointer.Type + " active=" + _dragActive);   // 【临时插桩】
         if (!_dragActive) return;
         if (_dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
@@ -2110,6 +2162,8 @@ internal sealed class FloatScheduleChildWindow : Window
     void EndDrag()
     {
         if (!_dragActive) return;
+        TouchDragProbe.Log("child", "drag_end", "grace=" + (_dragCaptureGraceTimer?.IsEnabled == true) +
+            " pending=" + _dragPendingValid);   // 【临时插桩】
         _dragActive = false;
         DisarmDragCaptureGrace();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefresh = false;
