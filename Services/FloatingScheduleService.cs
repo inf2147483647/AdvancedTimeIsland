@@ -1743,6 +1743,14 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     _logger.LogInformation("悬浮时间表窗口已创建，exStyle=0x{Ex:x}", (long)GetWindowLong(hwndLog, GWL_EXSTYLE));
             }
             catch { }
+            // 【临时插桩 touch-drag】WndProc 探针 + 窗口级 Avalonia 输入探针（诊断后删除）
+            try
+            {
+                var hwndProbe = _window?.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                TouchDragProbe.InstallWndProcHook(hwndProbe, "svc");
+                InstallAvaloniaInputProbeAv();
+            }
+            catch { }
 #endif
         };
         _window.Closing += (_, e) =>
@@ -2348,19 +2356,33 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (_window == null) return;
         // 点击穿透模式下，完全禁止任何本地交互（也包含拖拽），保证用户点击一定会穿透到下方窗口。
-        if (_settings.FloatingScheduleClickThrough) return;
+        if (_settings.FloatingScheduleClickThrough)
+        {
+            TouchDragProbe.Log("svc", "drag_skip", "press clickthrough");   // 【临时插桩】
+            return;
+        }
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
-        if (_hideAnimActiveAv) return;
+        if (_hideAnimActiveAv)
+        {
+            TouchDragProbe.Log("svc", "drag_skip", "press hideAnim");       // 【临时插桩】
+            return;
+        }
 
         var point = e.GetCurrentPoint(_containerBorder);
         // 仅响应：鼠标左键按下 / 触摸 / 笔（数位板）。右键、中键不拖拽。
         bool isMouseLeft = e.Pointer.Type == PointerType.Mouse && point.Properties.IsLeftButtonPressed;
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
-        if (!isMouseLeft && !isTouchOrPen) return;
+        if (!isMouseLeft && !isTouchOrPen)
+        {
+            TouchDragProbe.Log("svc", "drag_skip", "press type=" + e.Pointer.Type + " lbtn=" + point.Properties.IsLeftButtonPressed);   // 【临时插桩】
+            return;
+        }
 
         // 已有拖拽进行中（另一指针正在拖）→ 忽略多指/多设备的第二触点，避免争抢位置。
         // 上一次拖动没收到抬手（触摸流被系统取消，见看门狗注释）时先干净收尾，
         // 再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点把窗口瞬移过去。
+        TouchDragProbe.Log("svc", "drag_press", "type=" + e.Pointer.Type + " wasActive=" + _dragActiveAv +
+            " pos=" + point.Position.X.ToString("F0") + "," + point.Position.Y.ToString("F0"));   // 【临时插桩】
         if (_dragActiveAv) EndDragAv();
         DisarmDragCaptureGraceAv();
         // 锚点取 Avalonia 的 PointToScreen（物理像素）：不碰 GetCursorPos（150% 缩放下可能被 DPI 虚拟化，
@@ -2368,7 +2390,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         var avPt = _window.PointToScreen(e.GetPosition(_window));
         int pcx = avPt.X, pcy = avPt.Y;
         BeginDragAv(pcx, pcy);
-        if (!_dragActiveAv) return;
+        if (!_dragActiveAv)
+        {
+            TouchDragProbe.Log("svc", "drag_skip", "begin failed");         // 【临时插桩】
+            return;
+        }
         _dragPointerAv = e.Pointer;
         try { e.Pointer.Capture(_containerBorder); }
         catch (Exception ex) { _logger.LogDebug(ex, "统一拖拽 Capture 失败，将依赖事件冒泡继续。"); }
@@ -2398,6 +2424,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _edgeSlideOutPendingAv = false;
             _lastDragMoveTsAv = 0;
             _dragPendingValidAv = false;
+            TouchDragProbe.Log("svc", "drag_begin", "anchor=" + screenX + "," + screenY + " vsync=" + IsGlassVSyncActiveAv() +
+                " jelly=" + IsJellyEnabledAv() + " layer=" + _settings.FloatingScheduleWindowLayer +
+                " " + TouchDragProbe.DescribeWindow(_window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero));   // 【临时插桩】
             if (IsJellyEnabledAv() && _containerBorder != null)
             {
                 _containerBorder.RenderTransformOrigin = RelativePoint.Center;
@@ -2427,6 +2456,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         }
         catch (Exception ex)
         {
+            TouchDragProbe.Log("svc", "drag_skip", "begin exception " + ex.GetType().Name + " " + ex.Message);   // 【临时插桩】
             _logger.LogDebug(ex, "原生触摸拖动起拖失败，忽略。");
             EndDragAv();
         }
@@ -2471,6 +2501,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private void ContainerBorder_PointerMoved(object? sender, PointerEventArgs e)
     {
+        // 【临时插桩】记录到达本处理器的每一个移动事件（含被早退过滤的），判断触摸流是否进入拖动
+        if (_dragActiveAv || e.Pointer.Type == PointerType.Touch)
+            TouchDragProbe.Log("svc", "av_move", "type=" + e.Pointer.Type + " active=" + _dragActiveAv +
+                " same=" + (e.Pointer == _dragPointerAv));
         if (!_dragActiveAv || _window == null) return;
         if (_dragPointerAv == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointerAv)) return;
@@ -2633,6 +2667,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   真松手 / 宽限期耗尽才收尾，既不会中断触摸拖动，也不会留下卡死的拖拽状态。
     private void ContainerBorder_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
+        TouchDragProbe.Log("svc", "av_caplost", "type=" + e.Pointer.Type + " active=" + _dragActiveAv);   // 【临时插桩】
         if (!_dragActiveAv) return;
         if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
         ArmDragCaptureGraceAv();
@@ -2663,12 +2698,47 @@ public class FloatingScheduleService : IHostedService, IDisposable
         catch { }
     }
 
+    // 【临时插桩 touch-drag】窗口级输入探针：tunnel+bubble 双路记录所有到达本窗口的指针事件，
+    // 用于区分「Avalonia 根本没收到触摸（H1/H2）」与「收到了但被子控件吞掉/早退（H3）」。诊断后删除。
+    private void InstallAvaloniaInputProbeAv()
+    {
+        if (_window == null) return;
+        void Hook(Avalonia.Interactivity.RoutedEvent evt, string key)
+        {
+            _window.AddHandler(evt, new EventHandler<Avalonia.Interactivity.RoutedEventArgs>((_, e) =>
+            {
+                string type = "?", src = "?", pt = "";
+                if (e is Avalonia.Input.PointerEventArgs pe)
+                {
+                    type = pe.Pointer.Type.ToString();
+                    src = pe.Source?.GetType().Name ?? "?";
+                    if (type == "Mouse" && key == "av_move_w") return;   // 鼠标悬停移动不记，防刷屏
+                    pt = pe.GetPosition(_window).ToString();
+                }
+                else if (e is Avalonia.Input.PointerCaptureLostEventArgs cl)
+                {
+                    type = cl.Pointer.Type.ToString();
+                    src = cl.Source?.GetType().Name ?? "?";
+                }
+                TouchDragProbe.Log("svc", key, "type=" + type + " src=" + src + " handled=" + e.Handled + " " + pt);
+            }), Avalonia.Interactivity.RoutingStrategies.Tunnel | Avalonia.Interactivity.RoutingStrategies.Bubble,
+               handledEventsToo: true);
+        }
+        Hook(Avalonia.Input.InputElement.PointerPressedEvent, "av_press");
+        Hook(Avalonia.Input.InputElement.PointerMovedEvent, "av_move_w");
+        Hook(Avalonia.Input.InputElement.PointerReleasedEvent, "av_release");
+        Hook(Avalonia.Input.InputElement.PointerCaptureLostEvent, "av_caplost");
+        Hook(Avalonia.Input.InputElement.PointerWheelChangedEvent, "av_wheel");
+    }
+
 
     // 【统一拖拽】收尾：释放标记 + 恢复 SizeToContent + 补 z-order + 保存位置 + 贴边评估。
     //   幂等：_dragActiveAv=false 时直接返回（Released 与 CaptureLost 可能先后触发）。
     private void EndDragAv()
     {
         if (!_dragActiveAv) return;
+        TouchDragProbe.Log("svc", "drag_end", "grace=" + (_dragCaptureGraceTimerAv?.IsEnabled == true) +
+            " pending=" + _dragPendingValidAv);   // 【临时插桩】
         _dragActiveAv = false;
         DisarmDragCaptureGraceAv();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefreshAv = false;   // 【修复：拖动闪烁】恢复 z-order 刷新（紧随其后的 ApplyWindowLayer 会重设一次）
@@ -2744,6 +2814,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void ContainerBorder_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
         if (_window == null) return;
+        TouchDragProbe.Log("svc", "av_release", "type=" + e.Pointer.Type + " active=" + _dragActiveAv);   // 【临时插桩】
 
         // 【统一拖拽】本次拖拽由该指针发起 → 结束并收尾（EndDragAv 内恢复 SizeToContent + 补 z-order + 存位置 + 贴边评估）。
         //   非拖拽发起指针的 Released（如点击穿透外的杂散释放）→ 无状态需处理，直接忽略。
@@ -5919,6 +5990,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void ApplyDragWindowPosAv(long session, PixelPoint target)
     {
         if (session != _glassFrameSyncSessionAv || _window == null) return;
+        TouchDragProbe.Log("svc", "drag_apply", "vsync pos=" + target.X + "," + target.Y + " jelly=" + _jellySizingAv);   // 【临时插桩】
         try
         {
             // 【果冻效果】位置真正提交的这一帧才写形变：与窗口位移同帧上屏，避免指针事件与位置提交不同步导致抽搐。
@@ -5933,6 +6005,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void ApplyDragFrameAv(PixelPoint target)
     {
         if (_window == null) return;
+        TouchDragProbe.Log("svc", "drag_apply", "direct pos=" + target.X + "," + target.Y + " jelly=" + _jellySizingAv);   // 【临时插桩】
         // 【果冻效果】同上：形变与位置在同一提交点落地
         if (_jellySizingAv) ApplyJellyFrameAv(target);
         else _window.Position = target;
