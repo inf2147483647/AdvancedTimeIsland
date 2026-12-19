@@ -44,6 +44,19 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     double _dragStartX, _dragStartY, _cardStartX, _cardStartY;
     IPointer? _dragPointer;
 
+    // 右侧预览折起（默认折起）与左侧导航选中态
+    const double NavExpandedWidth = 283;
+    const double NavCompactWidth = 48;
+    readonly ColumnDefinition _navColumn = new(new GridLength(NavExpandedWidth));
+    readonly ColumnDefinition _previewColumn = new(new GridLength(0));
+    CollapsibleContentHost? _previewBodyHost;
+    TextBlock? _previewTitleText;
+    TextBlock? _previewToggleGlyph;
+    Button? _previewToggleButton;
+    bool _previewExpanded;
+    readonly List<Action<bool>> _navRefresh = new();
+    int _selectedPanelIndex;
+
     // ===== 自制标题栏（宿主禁用「使用系统标题栏」时与宿主窗口完全一致）=====
     const double TitleBarHeight = 32;
     // 宿主是否处于自制标题栏模式：宿主该设置需重启生效，故构造期读取一次即可。
@@ -101,7 +114,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         _settings = settings;
         Title = "ATI 高级外观";
         // 初始给一个适中的回退尺寸；Opened 后按实际屏幕工作区校准（构造期 Screens 可能未就绪）。
-        Width = 1040; Height = 510;   // 高度较旧版 680 降低 25%
+        Width = 1240; Height = 550;   // 与宿主设置窗口 HostWidth/HostHeight 一致
         MinWidth = 720; MinHeight = 200;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ShowInTaskbar = true;
@@ -117,19 +130,15 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
 #endif
         }
 
-        var root = new Grid { Margin = new Thickness(12, 0, 12, 12) };
-        root.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(160)));
+        // 左侧不预留外边距：宿主设置窗口的 NavigationView 从窗口左边缘开始铺满（导航项由控件自身 4px 水平边距定位）。
+        var root = new Grid { Margin = new Thickness(0, 0, 12, 12) };
+        root.ColumnDefinitions.Add(_navColumn); // 宿主 SettingsWindowNew 的 OpenPaneLength=283；折叠时收窄为 48 图标栏
         root.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
-        root.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(420)));
+        root.ColumnDefinitions.Add(_previewColumn);
+        root.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(36))); // 预览折起按钮独立列：始终可见，不被预览内容遮挡
 
-        // ---- 左导航 ----
-        var nav = new ListBox
-        {
-            ItemsSource = new[] { "窗口", "文本", "表格", "主题", "调试" },
-            SelectedIndex = 0,
-            Margin = new Thickness(0, 0, 12, 0),
-        };
-        nav.SelectionChanged += (_, _) => SwitchPanel(nav.SelectedIndex);
+        // ---- 左导航（样式对齐主设置 NavigationView：图标 + 文案 + 左侧强调条 + 圆角选中底）----
+        var nav = BuildNavigationSidebar();
         Grid.SetColumn(nav, 0);
         root.Children.Add(nav);
 
@@ -140,7 +149,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 0, 12, 0),
+            Margin = new Thickness(12, 0, 12, 0),
         };
         // 内容宿主同样置顶 / 横向拉伸：否则折叠栏折叠后会被 ScrollViewer 垂直居中，悬在设置区中部。
         _centerHost.HorizontalContentAlignment = HorizontalAlignment.Stretch;
@@ -149,11 +158,17 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         Grid.SetColumn(centerScroll, 1);
         root.Children.Add(centerScroll);
 
-        // ---- 右预览 ----
-        var right = new Grid { RowDefinitions = RowDefinitions.Parse("Auto,*") };
+        // ---- 右预览（可折起，默认折起）----
         // 预览“桌面”示例背景（彩色 + 网格）：半透明玻璃卡片叠在其上，可看出“透出背后内容”的玻璃感。
         // 说明：编辑器是不透明窗口，系统亚克力（需采样真实桌面）在此不可用，故用示例背景做可视化近似。
-        var previewHost = new Border { Background = BuildPreviewWallpaperBrush(), CornerRadius = new CornerRadius(8), ClipToBounds = true };
+        var previewHost = new Border
+        {
+            Width = 420,
+            Background = BuildPreviewWallpaperBrush(),
+            CornerRadius = new CornerRadius(8),
+            ClipToBounds = true,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
         _previewCanvas.Width = 396; _previewCanvas.Height = 640;
         _previewCard.Margin = new Thickness(0);
         var previewInner = new Panel();
@@ -164,10 +179,58 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         AttachPreviewDrag(previewHost);
         // 背景透卡几何随卡片位置/尺寸/缩放变化重算（拖动、内容重排、缩放都会触发布局更新）
         _previewCard.LayoutUpdated += (_, _) => UpdatePreviewBackdrop();
-        Grid.SetRow(previewHost, 1);
-        right.Children.Add(previewHost);
+
+        var right = new Grid { RowDefinitions = RowDefinitions.Parse("Auto,*"), ClipToBounds = true };
+        _previewTitleText = new TextBlock
+        {
+            Text = "预览",
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = ThemeHelper.GetTextBrush(),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+            IsVisible = false
+        };
+        var previewHeader = new Grid { Height = 40 };
+        previewHeader.Children.Add(_previewTitleText);
+        Grid.SetRow(previewHeader, 0);
+        right.Children.Add(previewHeader);
+
+        _previewBodyHost = IntroAnimationHelper.CreateCollapsibleContentHost(previewHost, expanded: false);
+        Grid.SetRow(_previewBodyHost, 1);
+        right.Children.Add(_previewBodyHost);
         Grid.SetColumn(right, 2);
         root.Children.Add(right);
+
+        // 折起 / 展开按钮放在单独的固定宽度列里：展开后按钮始终位于最右侧可点击，不会被预览内容盖住或随内容一起被裁剪。
+        _previewToggleGlyph = new TextBlock
+        {
+            Text = "‹",
+            FontSize = 16,
+            Foreground = ThemeHelper.GetTextBrush(),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _previewToggleButton = new Button
+        {
+            Content = _previewToggleGlyph,
+            Width = 30,
+            Height = 30,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 5, 0, 0),
+            Cursor = new Cursor(StandardCursorType.Hand)
+        };
+        ToolTip.SetTip(_previewToggleButton, "展开预览");
+        _previewToggleButton.Click += (_, _) => SetPreviewExpanded(!_previewExpanded);
+        var toggleHost = new Grid { Width = 36 };
+        toggleHost.Children.Add(_previewToggleButton);
+        Grid.SetColumn(toggleHost, 3);
+        root.Children.Add(toggleHost);
 
         var outer = new DockPanel();
         // 顶端提示 InfoBar（FluentAvalonia，经兼容层屏蔽 FA2/FA3 类型名差异；警告级、可关闭、深浅自适应）
@@ -209,8 +272,150 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             FloatScheduleVideoMaterial.ErrorReported -= OnVideoErrorReported;
             FloatScheduleVideoMaterial.Detach(_previewCard);   // 关闭窗口：停止预览卡片的视频解码
         };
+        _selectedPanelIndex = 0;
+        foreach (var refresh in _navRefresh) refresh(false);
+        if (_navRefresh.Count > 0) _navRefresh[0](true);
         SwitchPanel(0);
         RebuildPreview();
+    }
+
+    /// <summary>构建左侧选项栏：WinUI NavigationView 风格（图标 + 文本，选中项强调条与圆角底色）。</summary>
+    Control BuildNavigationSidebar()
+    {
+        // 使用宿主 Fluent System Icons 字体（AppBase.FluentIconsFontFamily）的字形码位：
+        // 窗口/主题/调试直接取宿主设置页注册的字形，文本/表格取同字体的 DocumentTextRegular / TableRegular。
+        var entries = new (string Title, string Glyph)[]
+        {
+            ("窗口", "\uF485"),
+            ("文本", "\uE74F"),
+            ("表格", "\uF0EB"),
+            ("主题", "\uE6AF"),
+            ("调试", "\uE2C8"),
+        };
+        // 直接复用宿主同款 FluentAvalonia NavigationView（含官方模板的导航项样式与宿主全局资源），
+        // OpenPaneLength 与宿主 SettingsWindowNew 保持一致（283），确保高度、图标/文字间距、选中指示条、
+        // 选中/悬停底色与宿主应用设置窗口完全一致。
+        var nativeNav = FluentAvaloniaCompatibilityHelper.CreateNavigationView(
+            entries, _selectedPanelIndex, index => SelectPanel(index), NavExpandedWidth);
+        if (nativeNav != null)
+        {
+            // 原生 NavigationView 的汉堡按钮只改 IsPaneOpen；外层 Grid 的导航列宽要同步收窄 / 恢复，
+            // 否则折叠后右侧会残留 235px 空白。
+            nativeNav.PropertyChanged += (_, e) =>
+            {
+                if (e.Property.Name == "IsPaneOpen" && e.NewValue is bool open)
+                {
+                    _navColumn.Width = new GridLength(open ? NavExpandedWidth : NavCompactWidth);
+                }
+            };
+            return nativeNav;
+        }
+
+        bool dark = ThemeHelper.IsDarkTheme();
+        var selectedBg = new SolidColorBrush(Color.Parse(dark ? "#22FFFFFF" : "#14000000"));
+        var hoverBg = new SolidColorBrush(Color.Parse(dark ? "#14FFFFFF" : "#0A000000"));
+        var normalFg = ThemeHelper.GetTextBrush();
+        var accent = ThemeHelper.GetLightBlueBrush();
+
+        var panel = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Margin = new Thickness(0, 8, 8, 0),
+            Spacing = 2
+        };
+
+        for (int i = 0; i < entries.Length; i++)
+        {
+            int index = i;
+            var indicator = new Border
+            {
+                Width = 3,
+                Height = 16,
+                CornerRadius = new CornerRadius(1.5),
+                Background = accent,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = false
+            };
+            var icon = new TextBlock
+            {
+                Text = entries[i].Glyph,
+                FontFamily = ClassIsland.Core.AppBase.FluentIconsFontFamily,
+                FontSize = 16,
+                Foreground = normalFg,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var label = new TextBlock
+            {
+                Text = entries[i].Title,
+                FontSize = 14,
+                Foreground = normalFg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0)
+            };
+
+            var grid = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("4,32,*") };
+            Grid.SetColumn(indicator, 0);
+            Grid.SetColumn(icon, 1);
+            Grid.SetColumn(label, 2);
+            grid.Children.Add(indicator);
+            grid.Children.Add(icon);
+            grid.Children.Add(label);
+
+            var item = new Border
+            {
+                Height = 36,
+                CornerRadius = new CornerRadius(4),
+                Background = Brushes.Transparent,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Child = grid
+            };
+
+            void Refresh(bool selected)
+            {
+                indicator.IsVisible = selected;
+                item.Background = selected ? selectedBg : Brushes.Transparent;
+                icon.Foreground = selected ? accent : normalFg;
+                label.Foreground = selected ? normalFg : normalFg;
+                label.FontWeight = selected ? FontWeight.SemiBold : FontWeight.Normal;
+            }
+
+            _navRefresh.Add(Refresh);
+            item.PointerEntered += (_, _) => { if (_selectedPanelIndex != index) item.Background = hoverBg; };
+            item.PointerExited += (_, _) => { if (_selectedPanelIndex != index) item.Background = Brushes.Transparent; };
+            item.PointerPressed += (_, e) =>
+            {
+                SelectPanel(index);
+                e.Handled = true;
+            };
+            panel.Children.Add(item);
+        }
+
+        void SelectPanel(int index)
+        {
+            _selectedPanelIndex = index;
+            for (int i = 0; i < _navRefresh.Count; i++) _navRefresh[i](i == index);
+            SwitchPanel(index);
+        }
+
+        return new Border { Child = panel, Margin = new Thickness(0, 0, 8, 0) };
+    }
+
+    /// <summary>展开 / 折起右侧预览栏（默认折起）。折叠态只保留边缘的展开按钮。</summary>
+    void SetPreviewExpanded(bool expanded)
+    {
+        _previewExpanded = expanded;
+        _previewColumn.Width = new GridLength(expanded ? 420 : 0);
+        if (_previewTitleText != null) _previewTitleText.IsVisible = expanded;
+        if (_previewToggleGlyph != null) _previewToggleGlyph.Text = expanded ? "›" : "‹";
+        if (_previewToggleButton != null) ToolTip.SetTip(_previewToggleButton, expanded ? "折起预览" : "展开预览");
+        if (_previewBodyHost != null)
+        {
+            // 先恢复可见再展开（隐藏态下没有可用宽度，直接设 IsExpanded 会量不到内容高度）；折起时隐藏避免残影。
+            _previewBodyHost.IsVisible = expanded;
+            _previewBodyHost.IsExpanded = expanded;
+        }
     }
 
     void OnVideoErrorReported(string message)
@@ -399,7 +604,10 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             if (screen == null) return;
             var wa = screen.WorkingArea;
             // 高度系数较旧版 0.82 降低 25% → 0.615；高度下限 200（MinHeight）
-            double w = Math.Clamp(Math.Floor(wa.Width * 0.82), MinWidth, 1080);
+            // 宽度与宿主设置窗口一致：最大 1240（HostWidth）；小屏幕按工作区 82% 收缩但不超出工作区
+            double maxW = Math.Min(1240, wa.Width);
+            double minW = Math.Min(MinWidth, maxW);
+            double w = Math.Clamp(Math.Floor(wa.Width * 0.82), minW, maxW);
             double h = Math.Clamp(Math.Floor(wa.Height * 0.615), MinHeight, 720);
             Width = w; Height = h;
         }
@@ -476,6 +684,12 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         p.Items.Add(RowSlider("效果强度 (0~100%)", _s.FloatingScheduleMaterialIntensity * 100, 0, 100, 1, v => _s.FloatingScheduleMaterialIntensity = v / 100.0, out _));
         // 液态玻璃真折射背景的采样率（直接绑定设置，改动即时生效；见设置项 XML 注释）
         p.Items.Add(RowNumeric("液态玻璃采样率 (1~240Hz)", _s.FloatingScheduleGlassSampleRateHz, 1, 240, 0.1, v => _s.FloatingScheduleGlassSampleRateHz = v));
+        // 采集预测：按显示器物理帧向前预测窗口位置以抵消采集延迟；0 表示禁用
+        // 帧数单位严格为当前显示器的物理刷新周期（60Hz≈16.7ms/帧、120Hz≈8.3ms/帧、240Hz≈4.2ms/帧），与采样率无关
+        var capturePredictionRow = RowSlider("采集预测 (0~10 物理帧)", _s.FloatingScheduleGlassCapturePredictionFrames, 0, 10, 1,
+            v => _s.FloatingScheduleGlassCapturePredictionFrames = (int)Math.Round(v), out _);
+        capturePredictionRow.Description = "单位是悬浮窗当前所在显示器的物理帧：按“预测帧数 × 1000/刷新率(Hz)”提前抓取背景以抵消采集与合成延迟。60Hz 一帧约 16.7ms，120Hz 约 8.3ms，240Hz 约 4.2ms；滑到 0 禁用。";
+        p.Items.Add(capturePredictionRow);
         // 采集方案已归中为唯一的 GDI 整屏采集，界面上不再提供切换项。
         // 拖动位移与渲染帧同步：把"窗口位置 + 玻璃背景"放在同一个 Avalonia 渲染帧内提交，消除背景 ±1 帧抖动（代价：固定 1 帧延迟）
         p.Items.Add(RowToggle("拖动位移与渲染帧同步", _s.FloatingScheduleGlassVSync, v => _s.FloatingScheduleGlassVSync = v));

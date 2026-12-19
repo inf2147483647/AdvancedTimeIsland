@@ -23,12 +23,42 @@ namespace AdvancedTimeIsland.FloatScheduleChild;
 
 internal sealed class FloatScheduleChildWindow : Window
 {
+    /// <summary>
+    /// 覆盖 Window.Position：嵌入桌面/壁纸层后窗口是 explorer 桌面宿主的子窗口，
+    /// Avalonia 的位置读写按父客户区相对坐标处理会与屏幕坐标错位（导致拖动偏移、位置无法正确记忆）。
+    /// 这里统一用 Win32 屏幕坐标读写（子窗口 SetWindowPos 自动换算为父客户区相对坐标）。
+    /// 句柄尚未创建时回退到基类实现（保留初始位置，Show 时由平台应用）。
+    /// </summary>
+    new PixelPoint Position
+    {
+        get
+        {
+            var hwnd = Hwnd;
+            if (hwnd != IntPtr.Zero &&
+                FloatScheduleDesktopHost.TryGetWindowScreenTopLeft(hwnd, out var x, out var y))
+            {
+                return new PixelPoint(x, y);
+            }
+            return base.Position;
+        }
+        set
+        {
+            var hwnd = Hwnd;
+            if (hwnd != IntPtr.Zero &&
+                FloatScheduleDesktopHost.TrySetWindowScreenTopLeft(hwnd, value.X, value.Y))
+            {
+                return;
+            }
+            base.Position = value;
+        }
+    }
     const string DefaultTitle = "AdvancedTimeIsland FloatingSchedule";
 
     readonly FloatSchedulePipeClient _pipe = new();
     CancellationTokenSource _cts = new();
 
     Border _card;
+    readonly Panel _rootPanel = new();
     FloatScheduleProgressRefs? _refs;
     FloatScheduleRenderModel? _lastModel;
     // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口透明级别（重复调用会让系统重新合成 → 可见闪烁）
@@ -84,7 +114,9 @@ internal sealed class FloatScheduleChildWindow : Window
         // 卡片外套一层 Panel：材质层会反复替换 _card.Child（整表重建 / 材质切换），
         //   光晕层必须留在卡片之外才不会被一起换掉；它对布局零贡献（MeasureOverride 返回 0）。
         _glow.OpacitySource = _card;
-        Content = new Panel { Children = { _card, _glow } };
+        _rootPanel.Children.Add(_card);
+        _rootPanel.Children.Add(_glow);
+        Content = _rootPanel;
         // 【空窗期占位】Init 只带行为设置，课表渲染模型要等宿主整理完档案才推送；这段时间卡片没有内容，
         //   SizeToContent 会把窗口缩成一小块空白。先挂上"转圈 + 上次尺寸"的占位块，模型到达即移除（见 RenderModel）。
         ShowLoadingPlaceholder();
@@ -123,6 +155,8 @@ internal sealed class FloatScheduleChildWindow : Window
         // 视频材质：窗口真正关闭时停止解码线程并释放文件（避免后台线程继续解码）。
         Closed += (_, _) =>
         {
+            try { _fpsMeter?.Dispose(); } catch { }
+            _fpsMeter = null;
             FloatScheduleVideoMaterial.Detach(_card);
             // 【桌面图标层】父窗口（explorer 的 Progman/WorkerW）销毁会**连带销毁**本窗口，
             //  这条路径不经过 Closing、无法拦下，窗口已不可恢复 → 用专用退出码退出，
@@ -296,28 +330,38 @@ internal sealed class FloatScheduleChildWindow : Window
         _ = Task.Run(() => _pipe.RunAsync(_cts.Token));
         StartStartupGuard();
         StartLocalDrive();   // 抗宿主异常的本地推进（宿主推送停更时按本地时钟维持课表状态）
-        StartFpsTimers();    // 高级外观：FPS 角标本地统计（写值按 _snap.ShowFps 门控）
+        UpdateFpsMeter();    // 高级外观：FPS 角标本地统计（真实出帧/无等待帧率）
         StartGlassTimer();   // 高级外观：液态玻璃真折射的背景采样（低频，材质=3 且可见时才抓）
     }
 
-    // ===== 高级外观：子进程 FPS（16ms 帧计数 + 500ms 写值；近似渲染帧率）=====
-    DispatcherTimer? _fpsFrameTimer, _fpsWriteTimer;
-    int _fpsFrames;
-    void StartFpsTimers()
+    // ===== 高级外观：FPS 角标本地统计（共享 FloatScheduleFpsMeter：真实渲染节拍计数 + 渲染忙碌时间，500ms 刷新）=====
+    FloatScheduleFpsMeter? _fpsMeter;
+    void UpdateFpsMeter()
     {
-        if (_fpsFrameTimer != null) return;
-        _fpsFrameTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _fpsFrameTimer.Tick += (_, _) => { if (_snap.ShowFps) _fpsFrames++; };
-        _fpsFrameTimer.Start();
-        _fpsWriteTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-        _fpsWriteTimer.Tick += (_, _) =>
+        if (_fpsMeter == null)
         {
-            if (!_snap.ShowFps || _refs?.FpsText == null) return;
-            double fps = _fpsFrames * 2.0;   // 500ms 窗口 → ×2
-            _fpsFrames = 0;
-            try { _refs.FpsText.Text = $"{fps:F1}/{fps:F1}"; } catch { }
-        };
-        _fpsWriteTimer.Start();
+            _fpsMeter = new FloatScheduleFpsMeter(this, OnFpsSample);
+            _fpsMeter.SetTarget(_rootPanel);
+        }
+        bool on = _snap.ShowFps && _refs?.FpsText != null;
+        _fpsMeter.SetActive(on);
+        if (on && _refs?.FpsText != null)
+        {
+            try
+            {
+                var text = FloatScheduleFpsMeter.Format(_fpsMeter.LastRenderFps, _fpsMeter.LastNoWaitFps);
+                if (_refs.FpsText.Text != text) _refs.FpsText.Text = text;
+            }
+            catch { }
+        }
+    }
+
+    void OnFpsSample(double renderFps, double noWaitFps)
+    {
+        if (!_snap.ShowFps) return;
+        var tb = _refs?.FpsText;
+        if (tb == null) return;
+        try { tb.Text = FloatScheduleFpsMeter.Format(renderFps, noWaitFps); } catch { }
     }
 
     // ===== 高级外观：液态玻璃"真折射"（路线 B）=====
@@ -411,7 +455,6 @@ internal sealed class FloatScheduleChildWindow : Window
     void ApplyDragWindowPos(long session, PixelPoint target)
     {
         if (session != _glassFrameSyncSession) return;
-        TouchDragProbe.Log("child", "drag_apply", "vsync pos=" + target.X + "," + target.Y + " jelly=" + _jellySizing);   // 【临时插桩】
         try
         {
             // 形变中位置 = 锚点 + 中心补偿，不能直接写目标位（否则窗口会"长大而右下漂移"）
@@ -424,7 +467,6 @@ internal sealed class FloatScheduleChildWindow : Window
     // 应用一帧拖动（**渲染帧同步关闭时的直接提交路径**）：位置 → 采样换图。
     void ApplyDragFrame(PixelPoint target)
     {
-        TouchDragProbe.Log("child", "drag_apply", "direct pos=" + target.X + "," + target.Y + " jelly=" + _jellySizing);   // 【临时插桩】
         if (_jellySizing) ApplyJellyFrame(target);   // 形变与窗口位置/尺寸同帧提交（见 SampleJellyDrag 注释）
         else Position = target;
         if (_glassCommitPending)
@@ -554,6 +596,7 @@ internal sealed class FloatScheduleChildWindow : Window
             return;
         }
         _glass.PreventCapture = _snap.PreventCapture;
+        _glass.CapturePredictionFrames = _snap.GlassCapturePredictionFrames;
         if (!_glass.CaptureAndRefract(hwnd, w, h, _glassCornerPx, out bool idle))
         {
             // 桌面真的静止（DDA 没有新合成帧）：正常的空闲帧，保持上一帧即可，不算失败、也不重同步参数。
@@ -680,46 +723,6 @@ internal sealed class FloatScheduleChildWindow : Window
         ReattachTopmostRefresh();
         ScheduleEdgeEval();
         PingRenderKeepAlive();   // 显示：画面刚变化，唤醒按需渲染保温
-        // 【临时插桩 touch-drag】WndProc 探针 + 窗口级 Avalonia 输入探针（诊断后删除）
-        try
-        {
-            TouchDragProbe.InstallWndProcHook(hwnd, "child");
-            InstallAvaloniaInputProbe();
-            TouchDragProbe.Log("child", "info", "opened " + TouchDragProbe.DescribeWindow(hwnd) +
-                " clickthrough=" + _snap.ClickThrough + " layer=" + _snap.Layer);
-        }
-        catch { }
-    }
-
-    // 【临时插桩 touch-drag】窗口级输入探针：tunnel+bubble 双路记录所有到达本窗口的指针事件
-    // （handledEventsToo=true，被子控件吞掉的也能看到）。诊断后删除。
-    void InstallAvaloniaInputProbe()
-    {
-        void Hook(Avalonia.Interactivity.RoutedEvent evt, string key)
-        {
-            AddHandler(evt, new EventHandler<Avalonia.Interactivity.RoutedEventArgs>((_, e) =>
-            {
-                string type = "?", src = "?", pt = "";
-                if (e is PointerEventArgs pe)
-                {
-                    type = pe.Pointer.Type.ToString();
-                    src = pe.Source?.GetType().Name ?? "?";
-                    if (type == "Mouse" && key == "av_move_w") return;   // 鼠标悬停移动不记，防刷屏
-                    pt = pe.GetPosition(this).ToString();
-                }
-                else if (e is PointerCaptureLostEventArgs cl)
-                {
-                    type = cl.Pointer.Type.ToString();
-                    src = cl.Source?.GetType().Name ?? "?";
-                }
-                TouchDragProbe.Log("child", key, "type=" + type + " src=" + src + " handled=" + e.Handled + " " + pt);
-            }), Avalonia.Interactivity.RoutingStrategies.Tunnel | Avalonia.Interactivity.RoutingStrategies.Bubble,
-               handledEventsToo: true);
-        }
-        Hook(InputElement.PointerPressedEvent, "av_press");
-        Hook(InputElement.PointerMovedEvent, "av_move_w");
-        Hook(InputElement.PointerReleasedEvent, "av_release");
-        Hook(InputElement.PointerCaptureLostEvent, "av_caplost");
     }
 
     // ===================== 管道消息 =====================
@@ -981,6 +984,36 @@ internal sealed class FloatScheduleChildWindow : Window
 
     public void RequestRestart() => SendTrayCommand(FloatScheduleTrayCommand.Restart);
 
+    /// <summary>
+    /// 游离状态（与宿主管道断开）下从托盘菜单重新启动 ClassIsland。
+    /// 优先使用插件下传的宿主 exe 路径，缺失时在宿主目录按常见文件名兜底查找。
+    /// </summary>
+    public void LaunchClassIsland()
+    {
+        try
+        {
+            string? exe = _snap.HostExePath;
+            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+            {
+                exe = null;
+                foreach (var name in new[] { "ClassIsland.Desktop.exe", "ClassIsland.exe" })
+                {
+                    var candidate = Path.Combine(Program.HostDir, name);
+                    if (File.Exists(candidate)) { exe = candidate; break; }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
+            var dir = Path.GetDirectoryName(exe);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                WorkingDirectory = string.IsNullOrEmpty(dir) ? Program.HostDir : dir,
+                UseShellExecute = true,
+            });
+        }
+        catch { }
+    }
+
     /// <summary>托盘"隐藏悬浮窗/显示悬浮窗"：切到 UI 线程改可见性。</summary>
     public void ToggleTrayHidden() => Dispatcher.UIThread.Post(() => SetTrayHidden(!_trayHidden));
 
@@ -1087,6 +1120,7 @@ internal sealed class FloatScheduleChildWindow : Window
             if (_lastModel != null) { try { RenderModel(_lastModel); } catch { } }
         }
         PingRenderKeepAlive();   // 设置快照应用后画面可能变化（位置/透明度/材质/边距）
+        try { UpdateFpsMeter(); } catch { }
     }
 
     /// <summary>
@@ -1811,8 +1845,6 @@ internal sealed class FloatScheduleChildWindow : Window
             _dragThrottleMs = FloatScheduleDisplayRefresh.GetDragThrottleMs(Hwnd);
             _dragScreenBounds = null;
             _dragStartScreenPx = new PixelPoint(screenX, screenY);
-            TouchDragProbe.Log("child", "drag_begin", "anchor=" + screenX + "," + screenY + " vsync=" + IsGlassVSyncActive() +
-                " jelly=" + (_snap.JellyEnabled) + " " + TouchDragProbe.DescribeWindow(Hwnd));   // 【临时插桩】
             ResetJellyForDrag();
             BeginJellySizing();
             _dragStartWindowPx = FloatScheduleNative.TryGetWindowTopLeft(Hwnd, out var tl) ? tl : Position;
@@ -1847,16 +1879,14 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (_snap.ClickThrough) { TouchDragProbe.Log("child", "drag_skip", "press clickthrough"); return; }   // 【临时插桩】
+        if (_snap.ClickThrough) return;
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
-        if (_hideAnimActive) { TouchDragProbe.Log("child", "drag_skip", "press hideAnim"); return; }           // 【临时插桩】
+        if (_hideAnimActive) return;
         var point = e.GetCurrentPoint(_card);
         bool isMouseLeft = e.Pointer.Type == PointerType.Mouse && point.Properties.IsLeftButtonPressed;
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
-        if (!isMouseLeft && !isTouchOrPen)
-        { TouchDragProbe.Log("child", "drag_skip", "press type=" + e.Pointer.Type + " lbtn=" + point.Properties.IsLeftButtonPressed); return; }   // 【临时插桩】
+        if (!isMouseLeft && !isTouchOrPen) return;
         // 上一次拖动没收到抬手时先干净收尾，再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点瞬移。
-        TouchDragProbe.Log("child", "drag_press", "type=" + e.Pointer.Type + " wasActive=" + _dragActive);   // 【临时插桩】
         if (_dragActive) EndDrag();
         DisarmDragCaptureGrace();
         // 锚点取 Avalonia 的 PointToScreen（物理像素）：不碰 GetCursorPos（150% 缩放下可能被 DPI 虚拟化，
@@ -1864,7 +1894,7 @@ internal sealed class FloatScheduleChildWindow : Window
         var avPt = this.PointToScreen(e.GetPosition(this));
         int pcx = avPt.X, pcy = avPt.Y;
         BeginDrag(pcx, pcy);
-        if (!_dragActive) { TouchDragProbe.Log("child", "drag_skip", "begin failed"); return; }               // 【临时插桩】
+        if (!_dragActive) return;
         _dragPointer = e.Pointer;
         try { e.Pointer.Capture(_card); } catch { }
         try { e.Handled = true; } catch { }
@@ -1872,10 +1902,6 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerMoved(object? sender, PointerEventArgs e)
     {
-        // 【临时插桩】记录到达本处理器的每一个移动事件（含被早退过滤的），判断触摸流是否进入拖动
-        if (_dragActive || e.Pointer.Type == PointerType.Touch)
-            TouchDragProbe.Log("child", "av_move", "type=" + e.Pointer.Type + " active=" + _dragActive +
-                " same=" + (e.Pointer == _dragPointer));
         if (!_dragActive || _dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
         // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
@@ -1922,7 +1948,6 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
-        TouchDragProbe.Log("child", "av_release", "type=" + e.Pointer.Type + " active=" + _dragActive);   // 【临时插桩】
         if (_dragPointer == null) return;
         if (_dragActive && ReferenceEquals(e.Pointer, _dragPointer))
         {
@@ -1933,7 +1958,6 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
-        TouchDragProbe.Log("child", "av_caplost", "type=" + e.Pointer.Type + " active=" + _dragActive);   // 【临时插桩】
         if (!_dragActive) return;
         if (_dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
@@ -2162,8 +2186,6 @@ internal sealed class FloatScheduleChildWindow : Window
     void EndDrag()
     {
         if (!_dragActive) return;
-        TouchDragProbe.Log("child", "drag_end", "grace=" + (_dragCaptureGraceTimer?.IsEnabled == true) +
-            " pending=" + _dragPendingValid);   // 【临时插桩】
         _dragActive = false;
         DisarmDragCaptureGrace();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefresh = false;
@@ -3069,6 +3091,7 @@ internal sealed class FloatScheduleChildWindow : Window
             _snap.BorderEnabled && _snap.Material != 3 && _snap.Material != 4,
             _snap.BorderPreset, _snap.BorderColorEnabled, _snap.BorderColor);
         _refs = refs;
+        try { UpdateFpsMeter(); } catch { }
         FloatScheduleRenderer.ApplyProgressRatio(refs.ClassProgressHost, refs.ClassProgressIndicator, model.ClassProgressRatio);
         FloatScheduleRenderer.ApplyProgressRatio(refs.BreakProgressHost, refs.BreakProgressIndicator, model.BreakProgressRatio);
         _lastClassRatio = model.ClassProgressRatio;

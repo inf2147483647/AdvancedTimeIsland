@@ -34,6 +34,10 @@ internal sealed class FloatScheduleTrayActions
     public Action? ResetWindow { get; init; }
     public Action? Restart { get; init; }
     public Action? ExitToBuiltIn { get; init; }
+    /// <summary>独立悬浮窗进程当前是否仍与宿主（ClassIsland 插件管道）连接；false 表示进程已"游离"。</summary>
+    public Func<bool>? IsHostConnected { get; init; }
+    /// <summary>游离状态下重新启动 ClassIsland 宿主。</summary>
+    public Action? LaunchHost { get; init; }
     /// <summary>当前层级：0=置底 1=置顶 2=桌面图标层 3=壁纸层。</summary>
     public Func<int>? Layer { get; init; }
     public Func<bool>? IsHidden { get; init; }
@@ -83,6 +87,7 @@ internal static class FloatScheduleTrayIcon
     private const int CmdResetWindow = 6;
     private const int CmdRestart = 7;
     private const int CmdExitToBuiltIn = 8;
+    private const int CmdLaunchHost = 11;
 
     private const uint NID_TIP_LENGTH = 128;
     private const string WindowClassName = "AdvancedTimeIslandFloatScheduleTrayWnd";
@@ -224,8 +229,18 @@ internal static class FloatScheduleTrayIcon
         if (menu == IntPtr.Zero) return;
         try
         {
-            AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenSettings, "打开悬浮窗设置");
-            AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenAdvancedSettings, "打开悬浮窗高级设置");
+            bool hostConnected = _actions.IsHostConnected?.Invoke() ?? true;
+            if (hostConnected)
+            {
+                AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenSettings, "打开悬浮窗设置");
+                AppendMenu(menu, MF_STRING, (UIntPtr)CmdOpenAdvancedSettings, "打开悬浮窗高级设置");
+            }
+            else
+            {
+                // 宿主退出后子进程仍"游离"存活时，两个设置入口都无法送达宿主：
+                // 合并成**单个**「启动 ClassIsland」，不再把前两项各改成一个同名项造成重复菜单。
+                AppendMenu(menu, MF_STRING, (UIntPtr)CmdLaunchHost, "启动 ClassIsland");
+            }
             AppendMenu(menu, MF_SEPARATOR, UIntPtr.Zero, string.Empty);
 
             // 层级子菜单：当前层级打勾（置顶/置底/桌面图标层三选一）
@@ -254,8 +269,17 @@ internal static class FloatScheduleTrayIcon
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.X, pt.Y, 0, hWnd, IntPtr.Zero);
             switch (cmd)
             {
-                case CmdOpenSettings: _actions.OpenSettings?.Invoke(); break;
-                case CmdOpenAdvancedSettings: _actions.OpenAdvancedSettings?.Invoke(); break;
+                case CmdOpenSettings:
+                    if (hostConnected) _actions.OpenSettings?.Invoke();
+                    else _actions.LaunchHost?.Invoke();
+                    break;
+                case CmdOpenAdvancedSettings:
+                    if (hostConnected) _actions.OpenAdvancedSettings?.Invoke();
+                    else _actions.LaunchHost?.Invoke();
+                    break;
+                case CmdLaunchHost:
+                    _actions.LaunchHost?.Invoke();
+                    break;
                 case CmdLayerTopmost: _actions.SetLayerTopmost?.Invoke(); break;
                 case CmdLayerBottom: _actions.SetLayerBottom?.Invoke(); break;
                 case CmdLayerDesktop: _actions.SetLayerDesktop?.Invoke(); break;
