@@ -653,7 +653,8 @@ public class AboutPage : SettingsPageBase
             var split = HanfuPageTemplate.RenderMarkdownWithTocToPanel(
                 BuildChangelogMarkdown(entries),
                 maxTocLevel: 2,
-                collapseListDetails: true);
+                collapseListDetails: true,
+                collapseOlderVersionSections: true);
             Grid.SetRow(split, 1);
             rootGrid.Children.Add(split);
         }

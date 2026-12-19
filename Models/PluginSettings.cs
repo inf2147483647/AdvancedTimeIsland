@@ -261,6 +261,7 @@ public class PluginSettings : INotifyPropertyChanged
     private double _floatingScheduleCornerRadius = 8.0;      // 用户决议 Q-A：默认 8px，保持现状观感
     private double _floatingScheduleMaterialIntensity = 0.5; // 效果强度 0~1（云母着色膜浓度、亚克力模糊度、液态玻璃折射度）
     private double _floatingScheduleGlassSampleRateHz = 30.0; // 液态玻璃真折射背景的采样率（Hz，1~240）
+    private int _floatingScheduleGlassCapturePredictionFrames = 1; // 液态玻璃采集预测帧数（物理帧，0~10，默认 1，0=禁用）
     private FloatingScheduleGlassCaptureMode _floatingScheduleGlassCaptureMode = FloatingScheduleGlassCaptureMode.GdiBitBlt;
     private bool _floatingScheduleGlassVSync = true;            // 液态玻璃拖动位移与渲染帧同步（位移与背景在同一渲染帧提交）
     private string _floatingScheduleCustomBackgroundPath = "";
@@ -1304,6 +1305,22 @@ public class PluginSettings : INotifyPropertyChanged
             if (Math.Abs(_floatingScheduleGlassSampleRateHz - v) > 0.001)
             {
                 _floatingScheduleGlassSampleRateHz = v;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>【液态玻璃】采集预测帧数（显示器物理帧，0~10 整数，默认 1，0=禁用）：
+    /// 按窗口拖动速度向前预测未来位置再抓取/折射背景，用于抵消采集 → 折射 → 提交的管线延迟。</summary>
+    public int FloatingScheduleGlassCapturePredictionFrames
+    {
+        get => _floatingScheduleGlassCapturePredictionFrames;
+        set
+        {
+            int v = Math.Clamp(value, 0, 10);
+            if (_floatingScheduleGlassCapturePredictionFrames != v)
+            {
+                _floatingScheduleGlassCapturePredictionFrames = v;
                 OnPropertyChanged();
             }
         }

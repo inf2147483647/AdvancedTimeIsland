@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Linq;
@@ -8,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using ClassIsland.Core.Abstractions.Services;
 using ClassIsland.Shared;
@@ -822,6 +824,208 @@ public static class FluentAvaloniaCompatibilityHelper
         }
 
         return new object();
+    }
+
+    /// <summary>
+    /// 使用宿主同款 FluentAvalonia NavigationView 构建左侧设置导航栏，保证导航项的高度、内边距、
+    /// 图标列宽、选中指示条、选中/悬停底色、圆角与字体完全沿用宿主官方设置窗口样式。
+    /// FA2 类型为 NavigationView / NavigationViewItem，FA3 类型为 FANavigationView / FANavigationViewItem。
+    /// 任一环节不可用时返回 null，由调用方回退到自绘导航。
+    /// </summary>
+    public static Control? CreateNavigationView(
+        IReadOnlyList<(string Text, string Glyph)> entries,
+        int selectedIndex,
+        Action<int>? onSelected,
+        double openPaneLength)
+    {
+        try
+        {
+            var navType = ResolveFaType("FluentAvalonia.UI.Controls.FANavigationView, FluentAvalonia")
+                          ?? ResolveFaType("FluentAvalonia.UI.Controls.NavigationView, FluentAvalonia");
+            var itemType = ResolveFaType("FluentAvalonia.UI.Controls.FANavigationViewItem, FluentAvalonia")
+                           ?? ResolveFaType("FluentAvalonia.UI.Controls.NavigationViewItem, FluentAvalonia");
+            if (navType == null || itemType == null)
+            {
+                return null;
+            }
+
+            var nav = Activator.CreateInstance(navType) as Control;
+            if (nav == null)
+            {
+                return null;
+            }
+
+            var navControl = nav;
+            navControl.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch;
+            navControl.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch;
+
+            SetFaProperty(navType, navControl, "PaneDisplayMode", "Left");
+            SetFaProperty(navType, navControl, "OpenPaneLength", openPaneLength);
+            SetFaProperty(navType, navControl, "CompactPaneLength", 48.0);
+            SetFaProperty(navType, navControl, "IsPaneOpen", true);
+            // 保留原生左上角汉堡按钮（与宿主设置窗口一致），点击即可在 283 展开态与 48 紧凑图标栏之间切换。
+            SetFaProperty(navType, navControl, "IsPaneToggleButtonVisible", true);
+            SetFaProperty(navType, navControl, "IsBackButtonVisible", false);
+            SetFaProperty(navType, navControl, "IsSettingsVisible", false);
+            SetFaProperty(navType, navControl, "AlwaysShowHeader", false);
+            SetFaProperty(navType, navControl, "SelectionFollowsFocus", false);
+
+            var menuProp = navType.GetProperty("MenuItems");
+            var menuItems = menuProp?.GetValue(navControl) as IList<object>;
+            if (menuItems == null && menuProp != null)
+            {
+                menuItems = new System.Collections.Generic.List<object>();
+                menuProp.SetValue(navControl, menuItems);
+            }
+
+            var createdItems = new System.Collections.Generic.List<object>();
+            if (menuItems != null)
+            {
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var item = Activator.CreateInstance(itemType);
+                    if (item == null) continue;
+                    SetFaProperty(itemType, item, "Content", entries[i].Text);
+                    // 宿主设置页导航的 IconSource 用的是 Fluent System Icons 字体（AppBase.FluentIconsFontFamily），
+                    // 传入的字形必须是该字体的 Fluent System Icons 码位，不能混用 Segoe Fluent Icons / MDL2 的码位。
+                    var icon = CreateFluentGlyphIconSource(entries[i].Glyph);
+                    SetFaProperty(itemType, item, "IconSource", icon);
+                    SetFaProperty(itemType, item, "SelectsOnInvoked", true);
+                    menuItems.Add(item);
+                    createdItems.Add(item);
+                }
+            }
+
+            // 与宿主设置窗口一致，监听 ItemInvoked（鼠标点击与键盘确认都会触发），而不是依赖 PointerPressed 时机。
+            int currentIndex = selectedIndex;
+            bool invokedAttached = false;
+            if (onSelected != null && createdItems.Count > 0)
+            {
+                try
+                {
+                    var invokedEvent = navType.GetEvent("ItemInvoked");
+                    var handlerType = invokedEvent?.EventHandlerType;
+                    var invokeMethod = handlerType?.GetMethod("Invoke");
+                    var parameters = invokeMethod?.GetParameters();
+                    if (invokedEvent != null && handlerType != null && parameters is { Length: 2 })
+                    {
+                        var adapterType = typeof(ReflectedEventAdapter<,>).MakeGenericType(
+                            parameters[0].ParameterType, parameters[1].ParameterType);
+                        var adapter = Activator.CreateInstance(adapterType)!;
+                        Action<object?, object?> callback = (_, args) =>
+                        {
+                            if (args == null) return;
+                            var argsType = args.GetType();
+                            var container = argsType.GetProperty("InvokedItemContainer")?.GetValue(args)
+                                            ?? argsType.GetProperty("InvokedItem")?.GetValue(args);
+                            int index = createdItems.FindIndex(x =>
+                                ReferenceEquals(x, container) || Equals(x, container));
+                            if (index < 0 || index == currentIndex) return;
+                            currentIndex = index;
+                            onSelected(index);
+                        };
+                        adapterType.GetField("Handler")!.SetValue(adapter, callback);
+                        var adapterInvoke = adapterType.GetMethod("Invoke")!;
+                        var del = Delegate.CreateDelegate(handlerType, adapter, adapterInvoke);
+                        invokedEvent.AddEventHandler(navControl, del);
+                        invokedAttached = true;
+                    }
+                }
+                catch
+                {
+                    invokedAttached = false;
+                }
+            }
+
+            if (!invokedAttached && onSelected != null)
+            {
+                for (int i = 0; i < createdItems.Count; i++)
+                {
+                    if (createdItems[i] is not InputElement input) continue;
+                    int index = i;
+                    input.AddHandler(InputElement.PointerPressedEvent,
+                        (_, _) =>
+                        {
+                            if (index == currentIndex) return;
+                            currentIndex = index;
+                            onSelected(index);
+                        }, RoutingStrategies.Bubble, handledEventsToo: true);
+                }
+            }
+
+            if (createdItems.Count > 0 && selectedIndex >= 0 && selectedIndex < createdItems.Count)
+            {
+                var selectedItem = createdItems[selectedIndex];
+                // 等模板与选择模型就绪后再设置 SelectedItem（与宿主设置窗口在页面加载后选中的时机一致），
+                // 避免模板应用前设置不生效导致初始项没有选中样式。
+                navControl.Loaded += (_, _) =>
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        try
+                        {
+                            navType.GetProperty("SelectedItem")?.SetValue(navControl, selectedItem);
+                        }
+                        catch
+                        {
+                        }
+                    }, DispatcherPriority.Background);
+                };
+            }
+
+            return navControl;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private sealed class ReflectedEventAdapter<TSender, TArgs>
+    {
+        public Action<object?, object?>? Handler;
+        public void Invoke(TSender? sender, TArgs args) => Handler?.Invoke(sender, args);
+    }
+
+    private static void SetFaProperty(Type type, object target, string propertyName, object? value)
+    {
+        try
+        {
+            var property = type.GetProperty(propertyName);
+            if (property == null || !property.CanWrite)
+            {
+                return;
+            }
+
+            if (value is string s && property.PropertyType.IsEnum)
+            {
+                var enumValue = Enum.Parse(property.PropertyType, s, ignoreCase: true);
+                property.SetValue(target, enumValue);
+                return;
+            }
+
+            if (property.PropertyType == typeof(double) && value is int intValue)
+            {
+                property.SetValue(target, (double)intValue);
+                return;
+            }
+
+            if (property.PropertyType == typeof(double) && value is float floatValue)
+            {
+                property.SetValue(target, (double)floatValue);
+                return;
+            }
+
+            if (value != null && !property.PropertyType.IsInstanceOfType(value))
+            {
+                return;
+            }
+
+            property.SetValue(target, value);
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>

@@ -62,6 +62,8 @@ internal class FloatScheduleApp : Application
             ResetWindow = () => MainWindow?.RequestResetWindow(),
             Restart = () => MainWindow?.RequestRestart(),
             ExitToBuiltIn = () => MainWindow?.RequestExitByUser(),
+            IsHostConnected = () => MainWindow?.PipeConnected == true,
+            LaunchHost = () => MainWindow?.LaunchClassIsland(),
             Layer = () => MainWindow?.Layer ?? 0,
             IsHidden = () => MainWindow?.IsTrayHidden ?? false,
         });

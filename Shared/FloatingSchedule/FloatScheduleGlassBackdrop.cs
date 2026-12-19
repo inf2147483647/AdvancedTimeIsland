@@ -68,6 +68,36 @@ public sealed class FloatScheduleGlassBackdrop
     int _workW, _workH;
     readonly FloatScheduleScreenCapture.CaptureSession _session = new();
 
+    // ===== 采集预测（按显示器物理帧，帧数可配置 0~10，0=禁用）=====
+    // 采集 → 折射 → 提交 → 合成 的管线延迟会让拖动时背景落后于窗口：
+    // 屏幕静态而窗口在动，抓到的还是"窗口过去所在位置"的背景，显示时窗口已经走到新位置。
+    // 这里按窗口拖动速度固定外推 3 个**显示器物理帧**后的窗口位置，直接抓取/折射那个"未来位置"的背景，
+    // 等帧真正上屏时窗口正好走到那里，从而抵消管线延迟。
+    // 【按物理帧】帧间隔取自悬浮窗所在显示器的实际刷新率（FloatScheduleDisplayRefresh）：
+    //   240Hz 一帧 ≈4.17ms，若按固定 60Hz 折算成 2 帧 ≈33ms 会把预测放大近 5 倍（"预测过多"）。
+    long _physicalFrameMsMicro = 16667;    // 所在显示器物理帧间隔 ×1000（微秒：60Hz=16667，120Hz=8333，240Hz=4167）
+    volatile int _capturePredictionFrames = 1; // 采集预测帧数（显示器物理帧，0~10 整数，默认 1，0=禁用）
+
+    /// <summary>采集预测帧数（显示器物理帧，0~10 整数，0=禁用）。UI/宿主线程写入，采样线程读取。</summary>
+    public int CapturePredictionFrames
+    {
+        get => Math.Clamp(_capturePredictionFrames, 0, 10);
+        set => _capturePredictionFrames = Math.Clamp(value, 0, 10);
+    }
+    IntPtr _refreshHwnd;                   // 物理帧间隔对应的窗口句柄
+    IntPtr _refreshMonitor;                // 上次查询时窗口所在显示器句柄（跨屏立即刷新）
+    long _refreshNextTick;                 // 下次重新查询刷新率的时刻（限频，避免每帧 EnumDisplaySettings）
+    // 速度估计用"位置真正发生变化"的相邻两次采样：拖动位置按渲染帧阶跃更新，
+    // 若用每次采样的差值，两次位置更新之间的原地点会被当成速度 0，平滑后速度偏小且抖动；
+    // 按两次位置变化的时间差算瞬时速度再平滑，方向与大小更稳定准确。
+    int _lastOriginX, _lastOriginY;
+    double _lastOriginTimeMs;             // 高精度时间（Stopwatch，毫秒）：TickCount64 在 Windows 上约 15.6ms 粒度，
+    double _lastMoveObservedTimeMs;       //   16ms 级采样会频繁出现 dt=0，导致速度被误判成 0（预测永远不生效）
+    double _dragVelX, _dragVelY;           // 窗口速度（物理像素/毫秒），指数平滑
+    bool _hasOriginSample;
+
+    static double NowMs() => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
     // 【指针光晕 / 粒子不在这里】它们与屏幕内容无关，曾烘焙进折射位图，导致窗口拖动时位置换算
     //   落后于窗口实际位置（抓帧→折射→提交要走一到几个采样周期）而抖动。现已移到独立渲染层
     //   <see cref="FloatSchedulePointerGlow"/>（渲染时取光标与窗口位置，0 延迟）。
@@ -75,6 +105,10 @@ public sealed class FloatScheduleGlassBackdrop
     FloatScheduleDesktopDuplication? _dda;
     long _ddaRetryTick;
     string? _ddaUnavailableReason;
+    // 最近一次**已发布**抓帧使用的屏幕矩形（采样线程写；RequestBackendReset/InvalidateContent 重置）。
+    // DDA 在桌面静止时不产新帧，但窗口/预测位置变了以后旧帧对应的屏幕区域已经错了：
+    // 必须区分“区域没变，复用上一帧”和“区域变了，要用 GDI 重抓”，否则拖动时背景冻结、采集预测永远无效。
+    int _lastCapX = int.MinValue, _lastCapY = int.MinValue, _lastCapW, _lastCapH;
 
     WriteableBitmap? _bmp;           // 卡片背景位图（按尺寸缓存复用，不逐帧新建）
     ImageBrush? _brush;              // 背景画笔（整幅位图直接铺满卡片）
@@ -100,6 +134,8 @@ public sealed class FloatScheduleGlassBackdrop
     {
         _brush = null;
         _layer = null;
+        // 作废“上一帧已覆盖的屏幕矩形”签名，下次必须重新抓帧，不能按静止复用旧帧。
+        _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
         // 桌面层：作废"静止画面签名"，下次采样必须重新折射一次（显示出来后尺寸/位置可能已变）
         _wallpaperGeneration = -1;
         lock (_frameLock)
@@ -194,11 +230,16 @@ public sealed class FloatScheduleGlassBackdrop
             try
             {
                 if (_dda.TryCaptureRegion(x, y, w, h, _capBuf!)) return true;
-                // 没有新合成帧 = 桌面这段时间没变化。此时不能回退 GDI：GDI 会白等一个合成周期，
-                // 把"1 帧"的延迟加回成 2 帧；保持上一帧内容更符合观感。
-                LastRejectReason = "桌面复制暂无新帧（桌面静止）";
-                noNewFrame = true;
-                return false;
+                // DDA 超时 = 桌面图像本身没有新合成帧。
+                // 但如果请求的矩形已经变了（窗口拖动 / 采集预测平移），上一帧只覆盖旧屏幕位置，
+                // 继续复用会让玻璃背景停在旧位置、采集预测偏移完全看不到效果。
+                // 这种"桌面静止但窗口在动"的情况必须落到下面用 GDI 抓新位置。
+                if (x == _lastCapX && y == _lastCapY && w == _lastCapW && h == _lastCapH)
+                {
+                    LastRejectReason = "桌面复制暂无新帧（桌面静止且抓帧区域未变）";
+                    noNewFrame = true;
+                    return false;
+                }
             }
             catch (Exception ex)
             {
@@ -210,6 +251,8 @@ public sealed class FloatScheduleGlassBackdrop
             }
         }
 
+        // DDA 不可用、超时但抓帧区域已变化（或 DDA 中途中断）→ GDI 抓当前矩形。
+        // 桌面静止且窗口不动时上面已 idle 早退，不会白白吃 GDI 的一个合成周期等待。
         if (FloatScheduleScreenCapture.TryCaptureScreenRegion(_session, x, y, w, h, _capBuf!)) return true;
         LastRejectReason = "BitBlt / GetDIBits 抓帧失败";
         return false;
@@ -229,6 +272,8 @@ public sealed class FloatScheduleGlassBackdrop
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx, out bool idle)
     {
         idle = false;
+        // 物理帧间隔按窗口所在显示器刷新率取值（换屏 / 定时刷新；高刷屏一帧远短于 16.7ms）
+        UpdatePhysicalFrameMs(hwnd);
         // 层级切换后丢弃失效的桌面复制会话（见 RequestBackendReset；_dda 归本线程独占）
         if (Interlocked.Exchange(ref _backendResetPending, 0) != 0)
         {
@@ -259,13 +304,16 @@ public sealed class FloatScheduleGlassBackdrop
             return false;
         }
 
+        // 按配置的物理帧数预测窗口位置（0=禁用：偏移为 0；静止时速度为 0 → 预测偏移为 0），后面按预测位置抓取/折射。
+        PredictOrigin(ox, oy, w, h, out int capOx, out int capOy);
+
         // 【桌面图标层：抓屏路线必然失效，改用壁纸位图折射】
         //   SetParent 之后本窗口是桌面宿主的**子窗口**，而 SetWindowDisplayAffinity 只对顶层窗口有效
         //   → 排除捕获恒失败 → 下面每帧都会被拒（表现为玻璃冻结/空白）。该层级因此改以桌面壁纸
         //   作为折射源：不抓屏、不需要排除，代价是折射内容不随下方窗口变化（该层级固有取舍）。
         //   判定以"此刻是否真的挂在桌面宿主下"为准：explorer 重启期间回退置底，会自动回到抓屏路线。
         if (FloatScheduleDesktopHost.IsAttached(hwnd))
-            return CaptureAndRefractWallpaper(ox, oy, w, h, cornerPx, out idle);
+            return CaptureAndRefractWallpaper(ox, oy, capOx, capOy, w, h, cornerPx, out idle);
 
         // GDI 抓屏前确保自身已排除出捕获：BitBlt 抓到的就是"自己正下方的合成画面"。
         // 【必须在耗时的抓帧之外】首次设置排除后要等 DWM 合成一帧，持锁会把 UI 线程的 Commit 卡住。
@@ -295,7 +343,7 @@ public sealed class FloatScheduleGlassBackdrop
         //   只是为了让色散抽样不撞到缓冲边界被 clamp 成条纹。
         //   四边分别按虚拟桌面可用空间收缩：贴边停靠时外扩区必然越界，而越界部分 BitBlt 给纯黑，
         //   宁可该侧退化为 clamp（等贴边滑出时本来就停采样），也不能整帧拒掉导致玻璃整块消失。
-        ComputeSamplingRect(ox, oy, w, h, out int padL, out int padT, out int capW, out int capH);
+        ComputeSamplingRect(capOx, capOy, w, h, out int padL, out int padT, out int capW, out int capH);
 
         EnsureBuffers(capW, capH);
 
@@ -304,7 +352,7 @@ public sealed class FloatScheduleGlassBackdrop
         //   锁屏 / 会话被占用 / 远程会话时 DDA 不可用 → 自动回退 GDI，并每 2 秒重试。
         //   桌面静止（DDA 无新帧）或抓帧失败时直接保持上一帧：光晕/粒子已是独立渲染层，
         //   不再需要"复用旧背景重算一遍"来推进它们的动画。
-        if (!CaptureWithPreferredBackend(ox - padL, oy - padT, capW, capH, out bool noNewFrame))
+        if (!CaptureWithPreferredBackend(capOx - padL, capOy - padT, capW, capH, out bool noNewFrame))
         {
             idle = noNewFrame;   // 桌面静止：正常的空闲帧，不是失败
             return false;
@@ -334,8 +382,108 @@ public sealed class FloatScheduleGlassBackdrop
         FloatScheduleScreenCapture.RefractForCard(_capBuf!, _workBuf!, capW, capH, cornerPx,
             padL, padT, w, h, true, transparentCenter: true);
 
+        _lastCapX = capOx - padL; _lastCapY = capOy - padT; _lastCapW = capW; _lastCapH = capH;
         PublishFrame(capW, capH, padL, padT, w, h);
         return true;
+    }
+
+    /// <summary>
+    /// 刷新物理帧间隔缓存：严格按 hwnd 当前所在显示器的实际刷新率取 1000/Hz（不套用拖动节流 60–240Hz 限幅）。
+    /// 每 500ms 限频重查以检测刷新率切换；跨显示器时用 MonitorFromWindow 立即识别并刷新，避免预测帧数沿用旧屏帧长。
+    /// </summary>
+    void UpdatePhysicalFrameMs(IntPtr hwnd)
+    {
+        long now = Environment.TickCount64;
+        IntPtr monitor = FloatScheduleDisplayRefresh.GetMonitorHandle(hwnd);
+        bool monitorChanged = monitor != _refreshMonitor;
+        if (hwnd == _refreshHwnd && !monitorChanged && now < _refreshNextTick) return;
+        _refreshHwnd = hwnd;
+        _refreshMonitor = monitor;
+        _refreshNextTick = now + (monitorChanged ? 100 : 500);
+        try
+        {
+            double ms = FloatScheduleDisplayRefresh.GetPhysicalFrameIntervalMs(hwnd);
+            if (ms < 0.5) return;
+            long us = (long)Math.Round(ms * 1000.0);
+            long old = Interlocked.Read(ref _physicalFrameMsMicro);
+            if (us != old)
+            {
+                Interlocked.Exchange(ref _physicalFrameMsMicro, us);
+                // 物理帧长变了，旧的速度采样时间基准没有意义：重置速度，下一批位置变化按新帧长重新估计
+                _hasOriginSample = false;
+                _dragVelX = _dragVelY = 0;
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 按窗口近期移动速度预测可配置个**物理帧**（0~10，0=禁用）后的左上角位置（屏幕物理像素）。桌面/壁纸层在拖动时
+    /// 窗口快速移动而屏幕背景静止，预测后的抓帧区域 = 帧上屏时窗口真正所在的位置，用来抵消
+    /// 采集 → 折射 → 提交的管线延迟。静止超过 2 个物理帧速度立即归零，避免停手后还继续向前预测；
+    /// 预测区域越出屏幕时回退当前位置，避免抓到越界黑像素。
+    /// </summary>
+    void PredictOrigin(int ox, int oy, int w, int h, out int predX, out int predY)
+    {
+        double nowMs = NowMs();
+        // 帧数口径：1 帧 = 窗口所在显示器的一整个物理刷新周期（1000 / 刷新率 Hz）。
+        double frameMs = Math.Max(0.5, Interlocked.Read(ref _physicalFrameMsMicro) / 1000.0);
+        if (!_hasOriginSample)
+        {
+            _lastOriginX = ox; _lastOriginY = oy; _lastOriginTimeMs = nowMs;
+            _lastMoveObservedTimeMs = nowMs;
+            _hasOriginSample = true;
+            _dragVelX = _dragVelY = 0;
+        }
+        else if (ox != _lastOriginX || oy != _lastOriginY)
+        {
+            double dt = nowMs - _lastOriginTimeMs;
+            double dxPx = ox - _lastOriginX;
+            double dyPx = oy - _lastOriginY;
+            _lastOriginX = ox; _lastOriginY = oy; _lastOriginTimeMs = nowMs;
+            _lastMoveObservedTimeMs = nowMs;
+            // 瞬时速度（px/ms）。异常大跳跃（窗口重建/贴边重定位等瞬移）不当作拖动速度。
+            if (dt >= 0.5 && dt <= 120.0)
+            {
+                double instX = dxPx / dt;
+                double instY = dyPx / dt;
+                if (Math.Abs(instX) <= 12.0 && Math.Abs(instY) <= 12.0)
+                {
+                    const double alpha = 0.6;
+                    _dragVelX += (instX - _dragVelX) * alpha;
+                    _dragVelY += (instY - _dragVelY) * alpha;
+                }
+                else
+                {
+                    _dragVelX = _dragVelY = 0;
+                }
+            }
+            else
+            {
+                _dragVelX = _dragVelY = 0;
+            }
+        }
+        else
+        {
+            // 窗口连续若干次采样都没动（超过 2 个物理帧）→ 已停手，速度立即清零，防止继续向前过冲。
+            if (nowMs - _lastMoveObservedTimeMs >= frameMs * 2.0)
+                _dragVelX = _dragVelY = 0;
+        }
+
+        int predFrames = CapturePredictionFrames;
+        // 物理帧语义：提前时间 = 预测帧数 × 该显示器一个物理帧的时长（与采样率/UI 渲染帧率无关）
+        double leadMs = predFrames * frameMs;
+        // 单帧预测偏移上限 = 按预测帧数与合理速度上限算出的最大位移，防止异常速度造成大幅偏移
+        double maxOffset = Math.Max(8.0, Math.Min(96.0, 12.0 * leadMs));
+        double dx = Math.Clamp(_dragVelX * leadMs, -maxOffset, maxOffset);
+        double dy = Math.Clamp(_dragVelY * leadMs, -maxOffset, maxOffset);
+        predX = ox + (int)Math.Round(dx);
+        predY = oy + (int)Math.Round(dy);
+        if ((predX != ox || predY != oy) &&
+            !FloatScheduleScreenCapture.IsRegionFullyOnScreen(predX, predY, w, h))
+        {
+            predX = ox; predY = oy;
+        }
     }
 
     /// <summary>
@@ -366,7 +514,7 @@ public sealed class FloatScheduleGlassBackdrop
     /// 读不到壁纸（动态壁纸 / 纯色桌面 / 解码失败）时返回 false 并置 idle，
     /// 让调用方保持上一帧、且**不要**触发"抓帧失败自愈"（那只会白白刷日志）。
     /// </summary>
-    bool CaptureAndRefractWallpaper(int ox, int oy, int w, int h, double cornerPx, out bool idle)
+    bool CaptureAndRefractWallpaper(int ox, int oy, int capOx, int capOy, int w, int h, double cornerPx, out bool idle)
     {
         idle = true;
         // 已排除出捕获的窗口在变成桌面子窗口后该亲和性已经失效；顺手归还，别让截图/录屏永远拍不到它
@@ -382,17 +530,17 @@ public sealed class FloatScheduleGlassBackdrop
         //   Poll 负责 1 秒粒度地发现"换了壁纸 / 换了填充方式 / 改了显示器布局"，此时版本号会 +1。
         FloatScheduleWallpaperSource.Poll();
         int generation = FloatScheduleWallpaperSource.Generation;
-        if (generation == _wallpaperGeneration && ox == _wallpaperX && oy == _wallpaperY &&
+        if (generation == _wallpaperGeneration && capOx == _wallpaperX && capOy == _wallpaperY &&
             w == _wallpaperW && h == _wallpaperH && Math.Abs(cornerPx - _wallpaperCorner) < 0.01)
         {
             LastRejectReason = "桌面层模式：壁纸与窗口均未变化，保持上一帧";
             return false;
         }
 
-        ComputeSamplingRect(ox, oy, w, h, out int padL, out int padT, out int capW, out int capH);
+        ComputeSamplingRect(capOx, capOy, w, h, out int padL, out int padT, out int capW, out int capH);
         EnsureBuffers(capW, capH);
         if (!FloatScheduleWallpaperSource.TryFillRegion(
-                ox - padL + _alignDx, oy - padT + _alignDy, capW, capH, _capBuf!))
+                capOx - padL + _alignDx, capOy - padT + _alignDy, capW, capH, _capBuf!))
         {
             LastRejectReason = "桌面层模式：读不到桌面壁纸位图，保持上一帧";
             return false;
@@ -402,7 +550,7 @@ public sealed class FloatScheduleGlassBackdrop
             padL, padT, w, h, true, transparentCenter: true);
         PublishFrame(capW, capH, padL, padT, w, h);
         _wallpaperGeneration = generation;
-        _wallpaperX = ox; _wallpaperY = oy; _wallpaperW = w; _wallpaperH = h;
+        _wallpaperX = capOx; _wallpaperY = capOy; _wallpaperW = w; _wallpaperH = h;
         _wallpaperCorner = cornerPx;
         return true;
     }
@@ -515,6 +663,9 @@ public sealed class FloatScheduleGlassBackdrop
         // 重新切层时把自校准结果清零：偏移是在"上一次层级/显示器状态"下测出来的，不能带进新状态
         _alignDx = _alignDy = 0;
         _nextAlignCheckTick = 0;
+        _hasOriginSample = false;
+        _dragVelX = _dragVelY = 0;
+        _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
         Interlocked.Exchange(ref _backendResetPending, 1);
     }
 

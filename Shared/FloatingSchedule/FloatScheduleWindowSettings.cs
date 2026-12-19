@@ -41,6 +41,12 @@ public sealed class FloatScheduleWindowSettings
     public bool FollowHostLifetime { get; set; } = true;
 
     /// <summary>
+    /// 宿主 ClassIsland 主程序 exe 路径（插件进程启动时采集）。独立悬浮窗进程在宿主退出后
+    /// "游离"存活时，托盘菜单前两项变为"启动 ClassIsland"，据此路径重新拉起宿主。
+    /// </summary>
+    public string HostExePath { get; set; } = "";
+
+    /// <summary>
     /// 插件包内独立程序 exe 的**内容指纹**（SHA256，由插件计算并下发）。
     /// 用途：插件更新后（exe 内容已变化），跟随启停=关 时仍冻结存活的旧子进程据此发现自己已被淘汰
     /// （它把自己的指纹与这里比对），主动以 <see cref="FloatScheduleIpc.ExitCodeSelfUpdate"/> 退出，
@@ -83,6 +89,8 @@ public sealed class FloatScheduleWindowSettings
     // 液态玻璃：真折射背景的采样率（Hz，1~240，默认 30）——子进程按此节流"抓屏 + 折射"，实际不低于 120Hz
     public double GlassSampleRateHz { get; set; } = 30.0;
     public bool GlassVSync { get; set; } = true;
+    /// <summary>液态玻璃采集预测帧数（显示器物理帧，0~10 整数，默认 1，0=禁用）。</summary>
+    public int GlassCapturePredictionFrames { get; set; } = 1;
     /// <summary>材质/背景 tint 基色（0xAARRGGBB，= 模型 CardBackgroundArgb 语义，供子进程材质层使用）。</summary>
     public uint TintArgb { get; set; } = 0xCC2D2D30;
     /// <summary>

@@ -169,7 +169,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private readonly PluginSettings _settings;
     private readonly ILogger<FloatingScheduleService> _logger;
 
-    private Window? _window;
+    private EmbeddedAwareWindow? _window;
     private Border? _containerBorder;
     // 指针光晕 / 粒子（液态玻璃）：独立渲染层，挂在卡片外层 Panel 上（材质层只替换卡片 Child，不会带走它）
     private FloatSchedulePointerGlow? _glowAv;
@@ -178,12 +178,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口着色（重复调用会让系统重新合成 → 可见闪烁）
     private (IntPtr Hwnd, int Mode, bool Dark, bool MaterialPath, uint Tint, double Intensity, double Corner,
         bool ClickThrough, bool PreventCapture, int Layer)? _backdropSignatureAv;
-    // 高级外观：FPS 角标文本引用（每次 Build 后刷新；UpdateProgress 500ms tick 写值）
+    // 高级外观：FPS 角标文本引用（每次 Build 后刷新）+ 本地统计器（真实出帧/无等待帧率，500ms 刷新）
     private Avalonia.Controls.TextBlock? _currentFpsTextAv;
-    private double _fpsRenderAv, _fpsNoWaitAv;
-    private long _fpsLastTickMsAv;
-    private int _fpsFrameCountAv;
-    private IDisposable? _fpsTickSubAv;
+    private FloatScheduleFpsMeter? _fpsMeterAv;
+    private Panel? _rootPanelAv;
     private Control? _rootContent;
     // 【修复：进度条有时总是满的（对齐 WPF 同一根因）】
     //  Avalonia ProgressBar 虽然不使用 WPF 的命名部件，但其自带模板的 IsVisible/IsIndeterminate 切换 +
@@ -1059,8 +1057,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _avStylesHookedHwndAv = IntPtr.Zero;
         // 穿透防抖缓存随窗口失效：重建后 ApplyClickThrough 必须重新应用（含非 Windows 的 IsHitTestVisible 兜底）
         _lastAppliedClickThrough = false;
-        _fpsTickSubAv?.Dispose();
-        _fpsTickSubAv = null;
+        try { _fpsMeterAv?.Dispose(); } catch { }
+        _fpsMeterAv = null;
+        _rootPanelAv = null;
         _currentFpsTextAv = null;
         _lastTransparencyModeAv = -1;
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
@@ -1645,7 +1644,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ApplyWin32BackdropCornerRadiusAv(_settings.FloatingScheduleCornerRadius);
         _windowBackdropCornerRadiusAv = _settings.FloatingScheduleCornerRadius;
         _backdropSignatureAv = null;   // 新窗口 → 背板幂等签名失效，首次应用必须真的调用系统 API
-        _window = new Window
+        _window = new EmbeddedAwareWindow
         {
             Title = "AdvancedTimeIsland FloatingSchedule",
             ExtendClientAreaToDecorationsHint = true,
@@ -1722,13 +1721,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //  非 Windows 平台下 Win 分支不执行，由此方法走 IsHitTestVisible 跨平台兜底）
             ApplyClickThrough();
             ApplyHoverFade(force: true);
-            // 高级外观：订阅渲染 tick 统计 FPS（窗口存在期间常驻，写值由 UpdateProgress 按开关门控）
-            try
-            {
-                _fpsLastTickMsAv = Environment.TickCount64;
-                _fpsTickSubAv = RenderTimerHelper.SubscribeTick(_window!, _ => _fpsFrameCountAv++);
-            }
-            catch { }
+            // 高级外观：FPS 角标本地统计（真实出帧/无等待帧率；按 ShowFps 开关与窗口可见性自动启停）
+            try { UpdateFpsMeterStateAv(); } catch { }
             // 【贴边隐藏】初次打开若保存的位置已贴边，防抖 250ms（等 SizeToContent 完成布局）后评估滑出
             ScheduleEdgeEvalAv();
 #if WINDOWS
@@ -1741,14 +1735,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 var hwndLog = _window?.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
                 if (hwndLog != IntPtr.Zero)
                     _logger.LogInformation("悬浮时间表窗口已创建，exStyle=0x{Ex:x}", (long)GetWindowLong(hwndLog, GWL_EXSTYLE));
-            }
-            catch { }
-            // 【临时插桩 touch-drag】WndProc 探针 + 窗口级 Avalonia 输入探针（诊断后删除）
-            try
-            {
-                var hwndProbe = _window?.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                TouchDragProbe.InstallWndProcHook(hwndProbe, "svc");
-                InstallAvaloniaInputProbeAv();
             }
             catch { }
 #endif
@@ -1780,8 +1766,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
             // 【隐藏/显示过渡动画】动画期间窗口会滑到屏幕顶端之外，同样不得持久化。
             if (_window?.IsVisible == true && !_edgeAnimatingAv && !_edgeHiddenAv && !_hideAnimActiveAv)
             {
-                _settings.FloatingSchedulePositionX = e.Point.X;
-                _settings.FloatingSchedulePositionY = e.Point.Y;
+                // 嵌入桌面/壁纸层后以 Win32 屏幕坐标为准（子窗口的 e.Point 可能是父客户区相对坐标）
+                var pos = _window.Position;
+                _settings.FloatingSchedulePositionX = pos.X;
+                _settings.FloatingSchedulePositionY = pos.Y;
             }
             // 【贴边隐藏】非拖拽中（防抖 250ms 后）评估是否贴边 → 滑出隐藏
             ScheduleEdgeEvalAv();
@@ -1806,7 +1794,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // 卡片外套一层 Panel：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），
         //   光晕层必须留在卡片之外才不会被一起换掉；它对布局零贡献（MeasureOverride 返回 0）。
         _glowAv = new FloatSchedulePointerGlow { OpacitySource = _containerBorder };
-        _window.Content = new Panel { Children = { _containerBorder, _glowAv } };
+        _rootPanelAv = new Panel { Children = { _containerBorder, _glowAv } };
+        _window.Content = _rootPanelAv;
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
         //   该库只会画 FallbackBrush（纯色）。这里收到通知后重渲染一次 → 自动回退到系统原生背板实现。
@@ -2356,33 +2345,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (_window == null) return;
         // 点击穿透模式下，完全禁止任何本地交互（也包含拖拽），保证用户点击一定会穿透到下方窗口。
-        if (_settings.FloatingScheduleClickThrough)
-        {
-            TouchDragProbe.Log("svc", "drag_skip", "press clickthrough");   // 【临时插桩】
-            return;
-        }
+        if (_settings.FloatingScheduleClickThrough) return;
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
-        if (_hideAnimActiveAv)
-        {
-            TouchDragProbe.Log("svc", "drag_skip", "press hideAnim");       // 【临时插桩】
-            return;
-        }
+        if (_hideAnimActiveAv) return;
 
         var point = e.GetCurrentPoint(_containerBorder);
         // 仅响应：鼠标左键按下 / 触摸 / 笔（数位板）。右键、中键不拖拽。
         bool isMouseLeft = e.Pointer.Type == PointerType.Mouse && point.Properties.IsLeftButtonPressed;
         bool isTouchOrPen = e.Pointer.Type == PointerType.Touch || e.Pointer.Type == PointerType.Pen;
-        if (!isMouseLeft && !isTouchOrPen)
-        {
-            TouchDragProbe.Log("svc", "drag_skip", "press type=" + e.Pointer.Type + " lbtn=" + point.Properties.IsLeftButtonPressed);   // 【临时插桩】
-            return;
-        }
+        if (!isMouseLeft && !isTouchOrPen) return;
 
         // 已有拖拽进行中（另一指针正在拖）→ 忽略多指/多设备的第二触点，避免争抢位置。
         // 上一次拖动没收到抬手（触摸流被系统取消，见看门狗注释）时先干净收尾，
         // 再按本次按下重新起拖，否则"点一下别处"会沿用旧锚点把窗口瞬移过去。
-        TouchDragProbe.Log("svc", "drag_press", "type=" + e.Pointer.Type + " wasActive=" + _dragActiveAv +
-            " pos=" + point.Position.X.ToString("F0") + "," + point.Position.Y.ToString("F0"));   // 【临时插桩】
         if (_dragActiveAv) EndDragAv();
         DisarmDragCaptureGraceAv();
         // 锚点取 Avalonia 的 PointToScreen（物理像素）：不碰 GetCursorPos（150% 缩放下可能被 DPI 虚拟化，
@@ -2390,11 +2365,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         var avPt = _window.PointToScreen(e.GetPosition(_window));
         int pcx = avPt.X, pcy = avPt.Y;
         BeginDragAv(pcx, pcy);
-        if (!_dragActiveAv)
-        {
-            TouchDragProbe.Log("svc", "drag_skip", "begin failed");         // 【临时插桩】
-            return;
-        }
+        if (!_dragActiveAv) return;
         _dragPointerAv = e.Pointer;
         try { e.Pointer.Capture(_containerBorder); }
         catch (Exception ex) { _logger.LogDebug(ex, "统一拖拽 Capture 失败，将依赖事件冒泡继续。"); }
@@ -2424,9 +2395,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _edgeSlideOutPendingAv = false;
             _lastDragMoveTsAv = 0;
             _dragPendingValidAv = false;
-            TouchDragProbe.Log("svc", "drag_begin", "anchor=" + screenX + "," + screenY + " vsync=" + IsGlassVSyncActiveAv() +
-                " jelly=" + IsJellyEnabledAv() + " layer=" + _settings.FloatingScheduleWindowLayer +
-                " " + TouchDragProbe.DescribeWindow(_window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero));   // 【临时插桩】
             if (IsJellyEnabledAv() && _containerBorder != null)
             {
                 _containerBorder.RenderTransformOrigin = RelativePoint.Center;
@@ -2456,7 +2424,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
         }
         catch (Exception ex)
         {
-            TouchDragProbe.Log("svc", "drag_skip", "begin exception " + ex.GetType().Name + " " + ex.Message);   // 【临时插桩】
             _logger.LogDebug(ex, "原生触摸拖动起拖失败，忽略。");
             EndDragAv();
         }
@@ -2501,10 +2468,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private void ContainerBorder_PointerMoved(object? sender, PointerEventArgs e)
     {
-        // 【临时插桩】记录到达本处理器的每一个移动事件（含被早退过滤的），判断触摸流是否进入拖动
-        if (_dragActiveAv || e.Pointer.Type == PointerType.Touch)
-            TouchDragProbe.Log("svc", "av_move", "type=" + e.Pointer.Type + " active=" + _dragActiveAv +
-                " same=" + (e.Pointer == _dragPointerAv));
         if (!_dragActiveAv || _window == null) return;
         if (_dragPointerAv == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointerAv)) return;
@@ -2667,7 +2630,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   真松手 / 宽限期耗尽才收尾，既不会中断触摸拖动，也不会留下卡死的拖拽状态。
     private void ContainerBorder_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
-        TouchDragProbe.Log("svc", "av_caplost", "type=" + e.Pointer.Type + " active=" + _dragActiveAv);   // 【临时插桩】
         if (!_dragActiveAv) return;
         if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
         ArmDragCaptureGraceAv();
@@ -2698,47 +2660,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         catch { }
     }
 
-    // 【临时插桩 touch-drag】窗口级输入探针：tunnel+bubble 双路记录所有到达本窗口的指针事件，
-    // 用于区分「Avalonia 根本没收到触摸（H1/H2）」与「收到了但被子控件吞掉/早退（H3）」。诊断后删除。
-    private void InstallAvaloniaInputProbeAv()
-    {
-        if (_window == null) return;
-        void Hook(Avalonia.Interactivity.RoutedEvent evt, string key)
-        {
-            _window.AddHandler(evt, new EventHandler<Avalonia.Interactivity.RoutedEventArgs>((_, e) =>
-            {
-                string type = "?", src = "?", pt = "";
-                if (e is Avalonia.Input.PointerEventArgs pe)
-                {
-                    type = pe.Pointer.Type.ToString();
-                    src = pe.Source?.GetType().Name ?? "?";
-                    if (type == "Mouse" && key == "av_move_w") return;   // 鼠标悬停移动不记，防刷屏
-                    pt = pe.GetPosition(_window).ToString();
-                }
-                else if (e is Avalonia.Input.PointerCaptureLostEventArgs cl)
-                {
-                    type = cl.Pointer.Type.ToString();
-                    src = cl.Source?.GetType().Name ?? "?";
-                }
-                TouchDragProbe.Log("svc", key, "type=" + type + " src=" + src + " handled=" + e.Handled + " " + pt);
-            }), Avalonia.Interactivity.RoutingStrategies.Tunnel | Avalonia.Interactivity.RoutingStrategies.Bubble,
-               handledEventsToo: true);
-        }
-        Hook(Avalonia.Input.InputElement.PointerPressedEvent, "av_press");
-        Hook(Avalonia.Input.InputElement.PointerMovedEvent, "av_move_w");
-        Hook(Avalonia.Input.InputElement.PointerReleasedEvent, "av_release");
-        Hook(Avalonia.Input.InputElement.PointerCaptureLostEvent, "av_caplost");
-        Hook(Avalonia.Input.InputElement.PointerWheelChangedEvent, "av_wheel");
-    }
-
-
     // 【统一拖拽】收尾：释放标记 + 恢复 SizeToContent + 补 z-order + 保存位置 + 贴边评估。
     //   幂等：_dragActiveAv=false 时直接返回（Released 与 CaptureLost 可能先后触发）。
     private void EndDragAv()
     {
         if (!_dragActiveAv) return;
-        TouchDragProbe.Log("svc", "drag_end", "grace=" + (_dragCaptureGraceTimerAv?.IsEnabled == true) +
-            " pending=" + _dragPendingValidAv);   // 【临时插桩】
         _dragActiveAv = false;
         DisarmDragCaptureGraceAv();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefreshAv = false;   // 【修复：拖动闪烁】恢复 z-order 刷新（紧随其后的 ApplyWindowLayer 会重设一次）
@@ -2814,7 +2740,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void ContainerBorder_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
         if (_window == null) return;
-        TouchDragProbe.Log("svc", "av_release", "type=" + e.Pointer.Type + " active=" + _dragActiveAv);   // 【临时插桩】
 
         // 【统一拖拽】本次拖拽由该指针发起 → 结束并收尾（EndDragAv 内恢复 SizeToContent + 补 z-order + 存位置 + 贴边评估）。
         //   非拖拽发起指针的 Released（如点击穿透外的杂散释放）→ 无状态需处理，直接忽略。
@@ -3126,8 +3051,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _window = null;
             // 11.3 合成材质视觉跟随窗口生命周期：窗口销毁时一并卸载（否则会残留到窗口句柄失效后的合成器）
             try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
-            _fpsTickSubAv?.Dispose();
-        _fpsTickSubAv = null;
+            try { _fpsMeterAv?.Dispose(); } catch { }
+        _fpsMeterAv = null;
+        _rootPanelAv = null;
         _currentFpsTextAv = null;
         _lastTransparencyModeAv = -1;
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
@@ -5770,6 +5696,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
             _rootContent = root;
             _currentFpsTextAv = refs.FpsText;
+            try { UpdateFpsMeterStateAv(); } catch { }
             _currentProgressHost = refs.ClassProgressHost;
             _currentProgressIndicator = refs.ClassProgressIndicator;
             _currentBreakProgressHost = refs.BreakProgressHost;
@@ -5990,7 +5917,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void ApplyDragWindowPosAv(long session, PixelPoint target)
     {
         if (session != _glassFrameSyncSessionAv || _window == null) return;
-        TouchDragProbe.Log("svc", "drag_apply", "vsync pos=" + target.X + "," + target.Y + " jelly=" + _jellySizingAv);   // 【临时插桩】
         try
         {
             // 【果冻效果】位置真正提交的这一帧才写形变：与窗口位移同帧上屏，避免指针事件与位置提交不同步导致抽搐。
@@ -6005,7 +5931,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void ApplyDragFrameAv(PixelPoint target)
     {
         if (_window == null) return;
-        TouchDragProbe.Log("svc", "drag_apply", "direct pos=" + target.X + "," + target.Y + " jelly=" + _jellySizingAv);   // 【临时插桩】
         // 【果冻效果】同上：形变与位置在同一提交点落地
         if (_jellySizingAv) ApplyJellyFrameAv(target);
         else _window.Position = target;
@@ -6137,6 +6062,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             return;
         }
         _glassAv.PreventCapture = _glassPreventCaptureAv;
+        _glassAv.CapturePredictionFrames = _settings.FloatingScheduleGlassCapturePredictionFrames;
         if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv, out bool idle))
         {
             // 桌面真的静止（DDA 没有新合成帧）：这是正常的空闲帧，保持上一帧即可。
@@ -6405,38 +6331,50 @@ public class FloatingScheduleService : IHostedService, IDisposable
         return tintArgb;
     }
 
-    /// <summary>进程内 FPS 角标：每 500ms 由渲染 tick 计数换算帧率，写入"渲染/无等待"双值。</summary>
-    private void UpdateFpsBadgeAv()
+    /// <summary>FPS 角标统计器采样回调（UI 线程，每 500ms）：写入"渲染/无等待"双值。</summary>
+    private void OnFpsSampleAv(double renderFps, double noWaitFps)
     {
-        if (!_settings.FloatingScheduleShowFps || _currentFpsTextAv == null) return;
-        long nowMs = Environment.TickCount64;
-        double elapsed = (nowMs - _fpsLastTickMsAv) / 1000.0;
-        if (elapsed <= 0.001) return;
-        _fpsRenderAv = _fpsFrameCountAv / elapsed;
-        _fpsFrameCountAv = 0;
-        _fpsLastTickMsAv = nowMs;
-        // 无等待 FPS：优先取渲染器上报帧率，取不到则回退实测值
-        double noWait = _fpsRenderAv;
+        if (!_settings.FloatingScheduleShowFps) return;
+        var tb = _currentFpsTextAv;
+        if (tb == null) return;
         try
         {
-            if (_window != null)
+            var text = FloatScheduleFpsMeter.Format(renderFps, noWaitFps);
+            if (tb.Text != text)
             {
-                var g = RenderTimerHelper.GetFps(_window);
-                if (g.HasValue && g.Value > 0) noWait = g.Value;
-            }
-        }
-        catch { }
-        _fpsNoWaitAv = noWait;
-        try
-        {
-            var text = $"{_fpsRenderAv:F1}/{_fpsNoWaitAv:F1}";
-            if (_currentFpsTextAv.Text != text)
-            {
-                _currentFpsTextAv.Text = text;
+                tb.Text = text;
                 PingRenderKeepAliveAv();   // 角标文字变了（画面变化）
             }
         }
         catch { }
+    }
+
+    /// <summary>按当前开关/窗口状态启动或停止进程内 FPS 角标统计器。</summary>
+    private void UpdateFpsMeterStateAv()
+    {
+        if (_window == null) return;
+        if (_fpsMeterAv == null && _rootPanelAv != null)
+        {
+            _fpsMeterAv = new FloatScheduleFpsMeter(_window, OnFpsSampleAv);
+            _fpsMeterAv.SetTarget(_rootPanelAv);
+        }
+        if (_fpsMeterAv == null) return;
+        bool on = _settings.FloatingScheduleShowFps && _currentFpsTextAv != null;
+        _fpsMeterAv.SetActive(on);
+        if (on && _currentFpsTextAv != null)
+        {
+            try
+            {
+                var text = FloatScheduleFpsMeter.Format(_fpsMeterAv.LastRenderFps, _fpsMeterAv.LastNoWaitFps);
+                if (_currentFpsTextAv.Text != text) _currentFpsTextAv.Text = text;
+            }
+            catch { }
+        }
+    }
+
+    private static string GetHostExePathSafe()
+    {
+        try { return Environment.ProcessPath ?? ""; } catch { return ""; }
     }
 
     /// <summary>构建悬浮窗行为设置快照（独立进程模式经 settings 消息推送；枚举以 int 传输避免跨程序集类型依赖）。</summary>
@@ -6470,6 +6408,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             FollowHostLifetime = _settings.FloatingScheduleFollowHostLifetime,
             // 下传子进程 exe 指纹：旧子进程在插件更新后据此识别自己已过期并退出
             ExeStamp = _hostProcess?.ChildExeStamp ?? "",
+            // 宿主 exe 路径：游离的子进程托盘菜单据此重新启动 ClassIsland
+            HostExePath = GetHostExePathSafe(),
             // ===== 高级外观：材质 / 边框 / 圆角 / 果冻 / FPS =====
             Material = mat,
             MaterialIntensity = _settings.FloatingScheduleMaterialIntensity,
@@ -6489,6 +6429,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ShowFps = _settings.FloatingScheduleShowFps,
             GlassSampleRateHz = _settings.FloatingScheduleGlassSampleRateHz,
             GlassVSync = _settings.FloatingScheduleGlassVSync,
+            GlassCapturePredictionFrames = _settings.FloatingScheduleGlassCapturePredictionFrames,
             TintArgb = tintArgb,
             DarkTheme = ResolveFloatingDarkThemeAv(),
             GlowTintArgb = ResolveGlowTintArgbAv(),
@@ -6921,7 +6862,6 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
         // 【悬浮窗隐藏】每 500ms Tick 重评一次隐藏/显示（基础/高级模式复用宿主设置与规则集、跟随模式查主窗口可见性）
         ApplyShouldHideAv();
-        UpdateFpsBadgeAv();
         if (_lessonsService == null) return;
         bool breaking = false;   // 提升到 try 外，供 finally 同步 _wasBreakLastTickAv 快照
         try
@@ -7457,6 +7397,46 @@ public class FloatingScheduleService : IHostedService, IDisposable
         catch
         {
             Finish();
+        }
+    }
+}
+
+/// <summary>
+/// 悬浮窗窗口：覆盖 <see cref="Window.Position"/>，嵌入桌面图标层/壁纸层（WS_CHILD）后
+/// 仍按屏幕坐标读写位置。父窗口是 explorer 桌面宿主时，Avalonia 直接 SetWindowPos 会把坐标
+/// 当作父客户区相对坐标，导致拖动偏移、位置回报错误（"嵌入壁纸后无法记忆位置"）。
+/// </summary>
+internal sealed class EmbeddedAwareWindow : Window
+{
+    new PixelPoint Position
+    {
+        get
+        {
+            try
+            {
+                var hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (hwnd != IntPtr.Zero &&
+                    FloatScheduleDesktopHost.TryGetWindowScreenTopLeft(hwnd, out var x, out var y))
+                {
+                    return new PixelPoint(x, y);
+                }
+            }
+            catch { }
+            return base.Position;
+        }
+        set
+        {
+            try
+            {
+                var hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (hwnd != IntPtr.Zero &&
+                    FloatScheduleDesktopHost.TrySetWindowScreenTopLeft(hwnd, value.X, value.Y))
+                {
+                    return;
+                }
+            }
+            catch { }
+            base.Position = value;
         }
     }
 }

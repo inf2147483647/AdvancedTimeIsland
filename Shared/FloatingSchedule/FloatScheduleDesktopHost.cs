@@ -75,6 +75,8 @@ public static class FloatScheduleDesktopHost
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll", SetLastError = true)]
+    static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll", SetLastError = true)]
     static extern IntPtr GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", SetLastError = true)]
     static extern IntPtr SetWindowLong(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -202,6 +204,40 @@ public static class FloatScheduleDesktopHost
         SetParent(hwnd, IntPtr.Zero);
         RestoreStyle(hwnd);
         SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
+    /// <summary>
+    /// 取窗口左上角的屏幕坐标（物理像素）。子窗口的 GetWindowRect 语义同样是屏幕坐标。
+    /// </summary>
+    public static bool TryGetWindowScreenTopLeft(IntPtr hwnd, out int x, out int y)
+    {
+        x = y = 0;
+        if (hwnd == IntPtr.Zero) return false;
+        if (!GetWindowRect(hwnd, out var rect)) return false;
+        x = rect.Left;
+        y = rect.Top;
+        return true;
+    }
+
+    /// <summary>
+    /// 把窗口移动到指定屏幕坐标（物理像素）。嵌入桌面/壁纸层后窗口是 WS_CHILD，
+    /// SetWindowPos 的 x/y 是相对父窗口客户区的坐标：这里先按父客户区原点换算，
+    /// 避免直接写入屏幕坐标导致位移偏移、位置回报错乱（"嵌入后无法记忆位置"的根因）。
+    /// </summary>
+    public static bool TrySetWindowScreenTopLeft(IntPtr hwnd, int screenX, int screenY)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        int x = screenX, y = screenY;
+        var parent = GetParent(hwnd);
+        if (parent != IntPtr.Zero)
+        {
+            var pt = new POINT { X = screenX, Y = screenY };
+            if (!ScreenToClient(parent, ref pt)) return false;
+            x = pt.X;
+            y = pt.Y;
+        }
+        return SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 

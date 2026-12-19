@@ -50,6 +50,9 @@ public class HanfuPageTemplate : SettingsPageBase
     /// 仅在更新日志抽屉开启，汉服页面等其它 markdown 场景保持原样。</summary>
     private bool _collapseListDetails;
 
+    /// <summary>是否把二级标题划分的版本段除首段外全部默认折叠（更新日志抽屉开启）。</summary>
+    private bool _collapseOlderVersionSections;
+
     // ==================== 分屏目录（左屏目录 / 右屏正文） ====================
     /// <summary>目录面板展开时的固定宽度。</summary>
     private const double TocWidth = 200.0;
@@ -242,13 +245,15 @@ public class HanfuPageTemplate : SettingsPageBase
     /// <param name="markdown">要渲染的 markdown 文本。</param>
     /// <param name="maxTocLevel">生成目录时收集的最大标题层级（1~3，超出范围自动收敛）。</param>
     /// <param name="collapseListDetails">是否把「**主标题**：细节」格式的列表条目渲染为主标题常显、细节默认折叠（更新日志用）。</param>
-    public static Control RenderMarkdownWithTocToPanel(string markdown, int maxTocLevel = 3, bool collapseListDetails = false)
+    /// <param name="collapseOlderVersionSections">是否把二级标题划分的版本段除首段外全部默认折叠（更新日志用）。</param>
+    public static Control RenderMarkdownWithTocToPanel(string markdown, int maxTocLevel = 3, bool collapseListDetails = false, bool collapseOlderVersionSections = false)
     {
         // 延迟初始化构造：不触发页面初始化，仅复用渲染与目录逻辑
         var page = new HanfuPageTemplate(true)
         {
             _tocMaxLevel = Math.Clamp(maxTocLevel, 1, 3),
-            _collapseListDetails = collapseListDetails
+            _collapseListDetails = collapseListDetails,
+            _collapseOlderVersionSections = collapseOlderVersionSections
         };
         page._collectTocHeadings = true;
 
@@ -951,10 +956,84 @@ InfoBar 语法格式：
         markdown = PreprocessLoadingTags(markdown);
 
         var document = Markdig.Markdown.Parse(markdown, MarkdownPipeline);
+        if (!_collapseOlderVersionSections)
+        {
+            foreach (var block in document)
+            {
+                var element = ConvertMarkdownBlock(block);
+                if (element != null)
+                {
+                    panel.Children.Add(element);
+                }
+            }
+            return;
+        }
+
+        // 更新日志：除第一个二级标题（最新版本）外，其余版本段正文默认折叠，点击标题展开/收起。
+        var versionSectionIndex = -1;
+        StackPanel? currentCollapsedBody = null;
         foreach (var block in document)
         {
+            if (block is HeadingBlock hb && hb.Level == 2)
+            {
+                versionSectionIndex++;
+                var heading = ConvertMarkdownBlock(block);
+                if (heading == null)
+                {
+                    currentCollapsedBody = null;
+                    continue;
+                }
+
+                if (versionSectionIndex == 0)
+                {
+                    panel.Children.Add(heading);
+                    currentCollapsedBody = null;
+                    continue;
+                }
+
+                currentCollapsedBody = new StackPanel
+                {
+                    Orientation = Orientation.Vertical,
+                    Spacing = 8
+                };
+                var bodyHost = IntroAnimationHelper.CreateCollapsibleContentHost(currentCollapsedBody, expanded: false);
+                var chevron = new TextBlock
+                {
+                    Text = "▸",
+                    FontSize = 14,
+                    Foreground = ThemeHelper.GetSubTextBrush(),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 12, 6, 0)
+                };
+                var header = new DockPanel
+                {
+                    Cursor = new Cursor(StandardCursorType.Hand),
+                    Background = Brushes.Transparent
+                };
+                DockPanel.SetDock(chevron, Dock.Left);
+                header.Children.Add(chevron);
+                header.Children.Add(heading);
+                header.PointerPressed += (_, e) =>
+                {
+                    bodyHost.IsExpanded = !bodyHost.IsExpanded;
+                    chevron.Text = bodyHost.IsExpanded ? "▾" : "▸";
+                    e.Handled = true;
+                };
+                panel.Children.Add(header);
+                panel.Children.Add(bodyHost);
+                continue;
+            }
+
             var element = ConvertMarkdownBlock(block);
-            if (element != null)
+            if (element == null)
+            {
+                continue;
+            }
+            if (currentCollapsedBody != null)
+            {
+                currentCollapsedBody.Children.Add(element);
+            }
+            else
             {
                 panel.Children.Add(element);
             }
