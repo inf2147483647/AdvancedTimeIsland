@@ -234,14 +234,15 @@ public class FloatingScheduleService : IHostedService, IDisposable
     // 拖拽状态（重置方案A → 只保留 SizeToContent 冻结状态 + Windows hwnd 引用；其余全删）
     private SizeToContent _preDragAvSizeMode;
 
-    // ========== 统一拖拽（鼠标 / 触摸 / 数位板笔 共用一套） ==========
+    // ========== 统一拖拽（鼠标走 Avalonia 指针事件；触摸/笔走 Win32 WM_POINTER 原生钩子） ==========
     //  坐标：Window.Position 与 PointToScreen 均为物理像素；位移 = 当前指针屏幕位 - 按下屏幕位，
     //  叠加到按下时的窗口位置即得新位置。全程以"按下瞬间"为基准做绝对位移，避免增量累加漂移与 DPI 反馈回环。
-    //  驱动源只有 Avalonia 指针事件（Pressed / Moved / Released / CaptureLost）。
-    //  【不要改成 Win32 子类化或"光标+左键"轮询】触摸不驱动系统光标，轮询位置跟不上手指；
-    //  WM_LBUTTONDOWN 也只在触摸被提升成鼠标输入时才合成，不可激活 / 被 SetParent 的窗口上不可靠。
-    //  2.0.7.1 触摸拖动正常，正是因为当时只用 Avalonia 指针事件。
+    //  触摸/笔在部分设备上会被系统的激活迁移 / Avalonia 捕获丢失打断（按下后没有 Moved），
+    //  故由 FloatSchedulePointerDragHook 在窗口过程最外层直接接管 WM_POINTERDOWN/UPDATE/UP；
+    //  钩子未能接管时（非 Windows / 安装失败 / 指针类型未知）仍回退到下面的 Avalonia 指针事件路径。
     private bool _dragActiveAv;
+    private bool _nativeTouchDragActiveAv;     // 当前拖动正由 Win32 原生触摸钩子驱动
+    private FloatSchedulePointerDragHook? _pointerDragHookAv;
     /// <summary>上一次应用过的层级（识别"进出桌面系层级"，切换时重置液态玻璃抓屏后端）。</summary>
     private int _glassLayerAppliedAv = -1;
     private IPointer? _dragPointerAv;
@@ -1051,6 +1052,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // （重置方案A → 系统原生拖拽在窗口销毁时由系统自动释放，不需要手动清理；此处只做收尾）
         FloatScheduleVideoMaterial.Detach(_containerBorder);   // 视频材质：停止解码线程并释放文件
         try { _window?.Close(); } catch { }
+        DisposePointerDragHookAv();
         _window = null;
         // 窗口已销毁：释放 WindowStylesCallback 委托引用并清挂钩标记，下次建窗时重新挂载
         _avWindowStylesCallbackAv = null;
@@ -1709,6 +1711,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ApplyPreventCaptureAv();
             // 【防隐藏窗口】50ms 节拍自检（外部 SW_HIDE/最小化/移出屏幕 → 尽快恢复，避免可见闪烁）
             StartAntiHideTimerAv();
+            // 【触摸/笔拖动】窗口过程最外层接管 WM_POINTER*（Avalonia 捕获在不可激活/嵌入层窗口上易丢失）
+            try { EnsurePointerDragHookAv(); } catch (Exception ex) { _logger.LogDebug(ex, "安装触摸拖动原生钩子失败（忽略，走 Avalonia 回退）"); }
 #endif
             ApplyWindowLayer();
             // 【系统材质背板】DWM / 窗口着色 API 只接受真实 HWND：窗口 Show 出句柄后必须重放一次，
@@ -1739,6 +1743,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             catch { }
 #endif
         };
+        _window.Closed += (_, _) => DisposePointerDragHookAv();
         _window.Closing += (_, e) =>
         {
             if (!_allowClose)
@@ -2344,6 +2349,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void ContainerBorder_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (_window == null) return;
+        // 本次触点已由 Win32 原生钩子接管：Avalonia 侧不再重复起拖/收尾。
+        if (_nativeTouchDragActiveAv) return;
         // 点击穿透模式下，完全禁止任何本地交互（也包含拖拽），保证用户点击一定会穿透到下方窗口。
         if (_settings.FloatingScheduleClickThrough) return;
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
@@ -2468,6 +2475,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     private void ContainerBorder_PointerMoved(object? sender, PointerEventArgs e)
     {
+        if (_nativeTouchDragActiveAv) return;
         if (!_dragActiveAv || _window == null) return;
         if (_dragPointerAv == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointerAv)) return;
@@ -2630,6 +2638,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   真松手 / 宽限期耗尽才收尾，既不会中断触摸拖动，也不会留下卡死的拖拽状态。
     private void ContainerBorder_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
+        if (_nativeTouchDragActiveAv) return;
         if (!_dragActiveAv) return;
         if (_dragPointerAv != null && !ReferenceEquals(e.Pointer, _dragPointerAv)) return;
         ArmDragCaptureGraceAv();
@@ -2666,6 +2675,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         if (!_dragActiveAv) return;
         _dragActiveAv = false;
+        _nativeTouchDragActiveAv = false;
+        try { _pointerDragHookAv?.CancelActive(); } catch { }
         DisarmDragCaptureGraceAv();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefreshAv = false;   // 【修复：拖动闪烁】恢复 z-order 刷新（紧随其后的 ApplyWindowLayer 会重设一次）
         try { _dragPointerAv?.Capture(null); } catch { }
@@ -2740,6 +2751,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void ContainerBorder_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
         if (_window == null) return;
+        if (_nativeTouchDragActiveAv) return;
 
         // 【统一拖拽】本次拖拽由该指针发起 → 结束并收尾（EndDragAv 内恢复 SizeToContent + 补 z-order + 存位置 + 贴边评估）。
         //   非拖拽发起指针的 Released（如点击穿透外的杂散释放）→ 无状态需处理，直接忽略。
@@ -2748,6 +2760,49 @@ public class FloatingScheduleService : IHostedService, IDisposable
             EndDragAv();
             try { e.Handled = true; } catch { }
         }
+    }
+
+    // ===================== 触摸/笔原生拖动钩子（WM_POINTER + 不可激活窗口的提升鼠标） =====================
+    private void EnsurePointerDragHookAv()
+    {
+        if (!OperatingSystem.IsWindows() || _window == null) return;
+        var hwnd = _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (hwnd == IntPtr.Zero) return;
+        _pointerDragHookAv ??= new FloatSchedulePointerDragHook(
+            OnNativeTouchDownAv, OnNativeTouchMoveAv, OnNativeTouchUpAv);
+        if (!_pointerDragHookAv.Install(hwnd))
+            _logger.LogDebug("触摸拖动原生钩子安装失败，回退 Avalonia 指针路径");
+    }
+
+    private void DisposePointerDragHookAv()
+    {
+        try { _pointerDragHookAv?.Dispose(); } catch { }
+        _pointerDragHookAv = null;
+        _nativeTouchDragActiveAv = false;
+    }
+
+    private bool OnNativeTouchDownAv(int screenX, int screenY)
+    {
+        if (_window == null || _settings.FloatingScheduleClickThrough || _hideAnimActiveAv) return false;
+        if (_dragActiveAv) EndDragAv();
+        BeginDragAv(screenX, screenY);
+        if (!_dragActiveAv) return false;
+        _dragPointerAv = null;            // 本次拖动由原生钩子驱动，不使用 Avalonia 指针捕获
+        _nativeTouchDragActiveAv = true;
+        return true;
+    }
+
+    private void OnNativeTouchMoveAv(int screenX, int screenY)
+    {
+        if (!_nativeTouchDragActiveAv || !_dragActiveAv) return;
+        MoveDragAv(screenX, screenY);
+    }
+
+    private void OnNativeTouchUpAv()
+    {
+        if (!_nativeTouchDragActiveAv) return;
+        _nativeTouchDragActiveAv = false;
+        EndDragAv();
     }
 
     // ===================== 设置变更 =====================
@@ -3047,6 +3102,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 try { _window.Close(); } catch { }
                 _allowClose = false;
             }
+            DisposePointerDragHookAv();
             // 释放窗口引用：EnsureWindow 守卫保证独立模式期间不再重建；回退时再重建
             _window = null;
             // 11.3 合成材质视觉跟随窗口生命周期：窗口销毁时一并卸载（否则会残留到窗口句柄失效后的合成器）

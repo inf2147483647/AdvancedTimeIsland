@@ -260,7 +260,7 @@ internal static class FloatScheduleTrayIcon
             AppendMenu(menu, MF_STRING, (UIntPtr)CmdToggleHidden, hidden ? "显示悬浮窗" : "隐藏悬浮窗");
             AppendMenu(menu, MF_STRING, (UIntPtr)CmdResetWindow, "复位窗口");
             AppendMenu(menu, MF_STRING, (UIntPtr)CmdRestart, "重启");
-            AppendMenu(menu, MF_STRING, (UIntPtr)CmdExitToBuiltIn, "退出至内置悬浮窗");
+            AppendMenu(menu, MF_STRING, (UIntPtr)CmdExitToBuiltIn, hostConnected ? "退出至内置悬浮窗" : "退出悬浮窗");
 
             if (!GetCursorPos(out var pt)) return;
             // 经典 Win32 要求：TrackPopupMenu 之前必须把宿主窗口设为前台，
