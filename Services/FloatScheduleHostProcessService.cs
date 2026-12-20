@@ -453,6 +453,12 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
             else
             {
                 _stopRequested = true;   // 抑制 Exited 重启，但不杀子进程（子进程进入冻结显示）
+                // 【Issue #21】冻结前强制恢复可见：宿主退出时主界面先关闭，FollowHost 隐藏规则可能刚把
+                //   Visible(false) 发给子进程；若就这么关管道，游离窗会永久隐藏且托盘无法恢复。
+                //   强制写一次可见并同步缓存，保证子进程没收到断开前的隐藏指令。
+                lock (_stateLock) _cachedVisible = true;
+                WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible,
+                    new FloatScheduleVisiblePayload { Visible = true }));
                 ClosePipe();
                 SetStatus(ChildStatus.Frozen);
             }

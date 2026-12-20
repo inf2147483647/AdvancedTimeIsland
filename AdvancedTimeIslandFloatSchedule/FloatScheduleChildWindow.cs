@@ -155,6 +155,9 @@ internal sealed class FloatScheduleChildWindow : Window
         // 视频材质：窗口真正关闭时停止解码线程并释放文件（避免后台线程继续解码）。
         Closed += (_, _) =>
         {
+            try { _pointerDragHook?.Dispose(); } catch { }
+            _pointerDragHook = null;
+            _nativeTouchDragActive = false;
             try { _fpsMeter?.Dispose(); } catch { }
             _fpsMeter = null;
             FloatScheduleVideoMaterial.Detach(_card);
@@ -723,6 +726,17 @@ internal sealed class FloatScheduleChildWindow : Window
         ReattachTopmostRefresh();
         ScheduleEdgeEval();
         PingRenderKeepAlive();   // 显示：画面刚变化，唤醒按需渲染保温
+        // 【触摸/笔拖动】窗口过程最外层接管 WM_POINTER*（Avalonia 捕获在不可激活/嵌入层窗口上易丢失）
+        try
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                _pointerDragHook ??= new FloatSchedulePointerDragHook(
+                    OnNativeTouchDown, OnNativeTouchMove, OnNativeTouchUp);
+                _pointerDragHook.Install(hwnd);
+            }
+        }
+        catch { }
     }
 
     // ===================== 管道消息 =====================
@@ -744,6 +758,14 @@ internal sealed class FloatScheduleChildWindow : Window
                 //   跟随启停=开 → 宿主多半已退出，加"60s 未重连即退出"兜底，避免变成僵尸；
                 //   跟随启停=关 → 保持存活与自主推进，等待宿主重启后被 adopt。
                 if (Program.FollowHostLifetime) StartReconnectGuard();
+                else if (!_hostVisible)
+                {
+                    // 【Issue #21】游离后不能再被宿主的最后一条 Visible(false) 永久隐藏：
+                    //   宿主退出时主界面先关闭，FollowHost 隐藏规则会把 Visible(false) 发下来；随后管道断开，
+                    //   窗口隐藏而 _trayHidden 仍是 false，托盘「隐藏/显示」也改不到 _hostVisible → 无法恢复。
+                    //   宿主已不在，恢复宿主可见性为 true（若用户用托盘手动隐藏则保留 _trayHidden），保持冻结显示且可恢复。
+                    SetHostVisible(true);
+                }
             }
         });
     }
@@ -946,13 +968,30 @@ internal sealed class FloatScheduleChildWindow : Window
         // 幂等：菜单项的 Command 与 Click 都挂了（双保险），可能先后触发，这里只处理第一次。
         if (Interlocked.Exchange(ref _exitRequested, 1) != 0) return;
         try { _pipe.Send(FloatScheduleIpcMsgType.ExitRequested, null); } catch { }
-        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-        t.Tick += (_, _) =>
+        // 托盘菜单回调运行在托盘 STA 线程（不是 Avalonia UI 线程）：
+        // 宿主在线时由插件收到 ExitRequested 后回发 Shutdown 退出；但游离状态（管道断开）没有宿主，
+        // 这里的 300ms 本地兜底定时器才是唯一退出路径。DispatcherTimer 必须在 UI 线程创建/启动，
+        // 否则 Start() 跨线程访问失败（异常被托盘消息循环静默吞掉）→ 菜单点了完全没反应。
+        Dispatcher.UIThread.Post(() =>
         {
-            try { t.Stop(); } catch { }
-            CloseAndExit();
-        };
-        t.Start();
+            try
+            {
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+                t.Tick += (_, _) =>
+                {
+                    try { t.Stop(); } catch { }
+                    CloseAndExit();
+                };
+                t.Start();
+            }
+            catch { CloseAndExit(); }
+        });
+        // 硬兜底：即使 UI 线程消息循环卡住 / 定时器未触发，游离悬浮窗也必须在 2 秒内真正退出。
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try { await System.Threading.Tasks.Task.Delay(2000).ConfigureAwait(false); } catch { }
+            Environment.Exit(0);
+        });
     }
 
     // ===================== 托盘菜单：其余命令统一交由插件执行 =====================
@@ -1780,13 +1819,14 @@ internal sealed class FloatScheduleChildWindow : Window
     }
     void RandomTitleTick(object? sender, EventArgs e) => ApplyRandomTitle();
 
-    // ===================== 拖拽（统一指针事件模型，对齐主项目语义） =====================
-    // ===== 拖动驱动源 =====
-    // 不要改成 Win32 子类化或"光标+左键"轮询：触摸不驱动系统光标，轮询位置跟不上手指；
-    // WM_LBUTTONDOWN 也只在触摸被提升成鼠标输入时才合成，不可激活 / 被 SetParent 的窗口上不可靠。
-    // 2.0.7.1 触摸拖动正常，正是因为当时只用 Avalonia 指针事件。
+    // ===================== 拖拽（鼠标 Avalonia 指针事件 / 触摸+笔 Win32 WM_POINTER 原生钩子） =====================
+    // 触摸 / 笔不再依赖 Avalonia 的 PointerCapture（在不可激活 / 嵌入桌面子窗口上可能按下后直接丢流），
+    // 由 FloatSchedulePointerDragHook 在窗口过程最外层直接接管 WM_POINTERDOWN/UPDATE/UP；
+    // 钩子未接管（非 Windows / 安装失败）时仍回退下面的 Avalonia 指针事件路径（鼠标始终走这里）。
 
     bool _dragActive;
+    bool _nativeTouchDragActive;
+    FloatSchedulePointerDragHook? _pointerDragHook;
     IPointer? _dragPointer;
     PixelPoint _dragStartScreenPx;
     PixelPoint _dragStartWindowPx;
@@ -1877,8 +1917,34 @@ internal sealed class FloatScheduleChildWindow : Window
         catch { EndDrag(); }
     }
 
+    // ===== 触摸/笔原生拖动钩子回调（Win32 WM_POINTER） =====
+    bool OnNativeTouchDown(int screenX, int screenY)
+    {
+        if (_snap.ClickThrough || _hideAnimActive) return false;
+        if (_dragActive) EndDrag();
+        BeginDrag(screenX, screenY);
+        if (!_dragActive) return false;
+        _dragPointer = null;          // 本次拖动由原生钩子驱动，不使用 Avalonia 指针捕获
+        _nativeTouchDragActive = true;
+        return true;
+    }
+
+    void OnNativeTouchMove(int screenX, int screenY)
+    {
+        if (!_nativeTouchDragActive || !_dragActive) return;
+        MoveDrag(screenX, screenY);
+    }
+
+    void OnNativeTouchUp()
+    {
+        if (!_nativeTouchDragActive) return;
+        _nativeTouchDragActive = false;
+        EndDrag();
+    }
+
     void Card_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (_nativeTouchDragActive) return;
         if (_snap.ClickThrough) return;
         // 隐藏/显示过渡动画期间禁止拖拽：动画正在移动窗口，此时接管位置会造成位置异常。
         if (_hideAnimActive) return;
@@ -1902,6 +1968,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerMoved(object? sender, PointerEventArgs e)
     {
+        if (_nativeTouchDragActive) return;
         if (!_dragActive || _dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
         // 【触摸拖动】收到移动事件 = 拖动仍在继续：取消宽限期并补回可能被系统丢掉的指针捕获
@@ -1948,6 +2015,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (_nativeTouchDragActive) return;
         if (_dragPointer == null) return;
         if (_dragActive && ReferenceEquals(e.Pointer, _dragPointer))
         {
@@ -1958,6 +2026,7 @@ internal sealed class FloatScheduleChildWindow : Window
 
     void Card_PointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
+        if (_nativeTouchDragActive) return;
         if (!_dragActive) return;
         if (_dragPointer == null) return;
         if (!ReferenceEquals(e.Pointer, _dragPointer)) return;
@@ -2187,6 +2256,8 @@ internal sealed class FloatScheduleChildWindow : Window
     {
         if (!_dragActive) return;
         _dragActive = false;
+        _nativeTouchDragActive = false;
+        try { _pointerDragHook?.CancelActive(); } catch { }
         DisarmDragCaptureGrace();   // 收尾：停掉捕获宽限期（可能正是它调用了本方法）
         _suppressTopmostRefresh = false;
         // 形变中：先把基准锚点钉到最终落点（回弹期间窗口位置 = 锚点 + 中心补偿）

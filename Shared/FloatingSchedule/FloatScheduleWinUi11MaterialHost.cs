@@ -139,8 +139,8 @@ public static class FloatScheduleWinUi11MaterialHost
     /// <summary>
     /// 把材质挂到指定窗口（幂等：同一窗口同材质重复调用只更新跟踪）。
     /// 需要窗口已 Show（合成器与 swapchain 视觉在首帧后存在）。模糊背板与着色层都由本宿主在合成视觉里绘制。
-    /// Win10 没有云母（也没有模糊壁纸笔刷）→ 用"双重亚克力"：窗口级亚克力（AccentPolicy，见
-    /// <see cref="FloatScheduleNativeBackdrop"/>）+ 卡片级合成亚克力（本宿主），两者叠加出接近云母的不透明度。
+    /// Win10 没有云母（也没有模糊壁纸笔刷）→ 与亚克力同走单层合成背板：桌面 backdrop 模糊 + 合成着色 +
+    /// 圆角裁剪（不再叠窗口级 AccentPolicy 亚克力，见 Session.TryCreate 里的说明）。
     /// </summary>
     public static bool TryAttach(TopLevel topLevel, Control card, int material, double cornerRadius, Color tint, double intensity)
     {
@@ -224,7 +224,8 @@ public static class FloatScheduleWinUi11MaterialHost
     public static bool TintInComposition => _session is { Stale: false } s && s.HasTint;
 
     /// <summary>
-    /// 着色不透明度（CI 的 TintOpacity 语义；Win10 的双层亚克力需要更高的不透明度才像云母）。
+    /// 着色不透明度（CI 的 TintOpacity 语义；Win10 无系统云母、与亚克力同走单层合成背板，
+    /// 着色比 Win11 云母略浓一点才更接近云母观感）。
     /// 合成视觉与 Avalonia 兜底着色层必须用同一套算法，否则切换路径时颜色会跳变。
     /// </summary>
     public static uint ComputeTintArgb(int material, Color tint, double intensity)
@@ -282,6 +283,8 @@ public static class FloatScheduleWinUi11MaterialHost
         static Type? tSpriteVisual, tColorBrush, tWinRTColor;
         static Type? tSurface, tWindow, tShared, tUtils;
         static MethodInfo? qI;
+        static MethodInfo? createProxy;
+        static FieldInfo? tWinRTColorA, tWinRTColorR, tWinRTColorG, tWinRTColorB;
 
         const string Ns = "Avalonia.Win32.WinRT.";
 
@@ -327,7 +330,16 @@ public static class FloatScheduleWinUi11MaterialHost
                 qI = runtimeType?
                     .GetMethods(BindingFlags.Public | BindingFlags.Static)
                     .FirstOrDefault(m => m.Name == "QueryInterface" && m.IsGenericMethodDefinition);
-                return qI != null;
+                createProxy = runtimeType?.GetMethod("CreateProxyFor", BindingFlags.Public | BindingFlags.Static, null,
+                    new[] { typeof(Type), typeof(IntPtr), typeof(bool) }, null);
+                if (tWinRTColor != null)
+                {
+                    tWinRTColorA = tWinRTColor.GetField("A");
+                    tWinRTColorR = tWinRTColor.GetField("R");
+                    tWinRTColorG = tWinRTColor.GetField("G");
+                    tWinRTColorB = tWinRTColor.GetField("B");
+                }
+                return qI != null && createProxy != null;
             }
             catch (Exception ex) { LastError = "ProbeTypes: " + ex.Message; return false; }
         }
@@ -345,7 +357,6 @@ public static class FloatScheduleWinUi11MaterialHost
         readonly object? _roundedGeometry;  // ICompositionRoundedRectangleGeometry（SetCornerRadius / SetSize）
         readonly IntPtr _hwnd;
         readonly bool _ownsHostBackdrop;
-        readonly bool _ownsAccentUnderlay;
         readonly int _material;
         readonly object _surface;
         readonly object _window;
@@ -357,12 +368,10 @@ public static class FloatScheduleWinUi11MaterialHost
         bool _stale;
         PixelRect _lastRect = new(-1, -1, 0, 0);
         double _cornerRadius;
-        uint _lastAccentArgb;
-        double _lastAccentIntensity = -1;
 
         Session(TopLevel topLevel, Control card, int material, double cornerRadius, object syncRoot, object rootChildren,
             object hostContainer, object hostVisual, object blurVisual, object? baseBrush,
-            object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop, bool ownsAccentUnderlay,
+            object? clip, object? geometry, object? roundedGeometry, IntPtr hwnd, bool ownsHostBackdrop,
             object surface, object window, object swapchain, object compositor,
             object? tintVisual, object? tintBrush, uint tintArgb)
         {
@@ -381,7 +390,6 @@ public static class FloatScheduleWinUi11MaterialHost
             _roundedGeometry = roundedGeometry;
             _hwnd = hwnd;
             _ownsHostBackdrop = ownsHostBackdrop;
-            _ownsAccentUnderlay = ownsAccentUnderlay;
             _surface = surface;
             _window = window;
             _swapchain = swapchain;
@@ -414,18 +422,6 @@ public static class FloatScheduleWinUi11MaterialHost
             {
                 _cornerRadius = cornerRadius;
                 Invoke(_roundedGeometry, tRoundedGeometry!, "SetCornerRadius", new Vector2((float)cornerRadius, (float)cornerRadius));
-            }
-            if (_ownsAccentUnderlay)
-            {
-                uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
-                // 只在着色/强度真的变了才重设（每次重绘都调用窗口级 API 会造成可见闪烁）
-                if (argb != _lastAccentArgb || Math.Abs(intensity - _lastAccentIntensity) > 0.01)
-                {
-                    _lastAccentArgb = argb;
-                    _lastAccentIntensity = intensity;
-                    bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;
-                    FloatScheduleNativeBackdrop.Apply(_hwnd, 1, dark, argb, intensity, 0);
-                }
             }
             // 着色层同步（主题 / 强度变化）：只换笔刷颜色，不重建视觉
             UpdateTint(tint, intensity);
@@ -472,7 +468,6 @@ public static class FloatScheduleWinUi11MaterialHost
             object? clip = null, geometry = null, roundedGeometry = null;
             object? tintVisual = null, tintBrush = null;
             bool ownsHostBackdrop = false;
-            bool ownsAccentUnderlay = false;
             uint tintArgb = ComputeTintArgb(material, tint, intensity);
             try
             {
@@ -524,19 +519,32 @@ public static class FloatScheduleWinUi11MaterialHost
                     tintVisual = Invoke(compositor, tCompositor!, "CreateSpriteVisual");
                     if (tintVisual != null)
                     {
+                        // CreateSpriteVisual 返回的是 ISpriteVisual 代理，它不实现 IVisual：
+                        //   SetRelativeSizeAdjustment 用 IVisual2 代理、SetIsVisible / InsertAtTop(IVisual) 用 IVisual 代理、
+                        //   SetBrush 才用 ISpriteVisual 代理。此前直接拿 ISpriteVisual 代理去调 IVisual.SetIsVisible，
+                        //   反射抛 TargetException（Object does not match target type）→ 着色层每次都失败 → 退化成
+                        //   Avalonia 层那一块 34% 的兜底着色（内容重建时还会周期性闪一下）。
                         var tintVisual2 = QI(tintVisual, tVisual2!);
+                        var tintVisualV = QI(tintVisual, tVisual!);
+                        if (tintVisual2 == null || tintVisualV == null)
+                            throw new InvalidOperationException("着色视觉 QI 失败（IVisual/IVisual2）");
                         Invoke(tintVisual2, tVisual2!, "SetRelativeSizeAdjustment", new Vector2(1f, 1f));
-                        Invoke(tintVisual, tVisual!, "SetIsVisible", 1);
+                        Invoke(tintVisualV, tVisual!, "SetIsVisible", 1);
                         tintBrush = CreateSolidBrush(compositor, tintArgb);
                         if (tintBrush == null)
                         {
+                            DisposeObj(tintVisualV);
+                            DisposeObj(tintVisual2);
                             DisposeObj(tintVisual);
                             tintVisual = null;
                         }
                         else
                         {
                             Invoke(tintVisual, tSpriteVisual!, "SetBrush", tintBrush);
-                            Invoke(hostChildren, tVisualCollection!, "InsertAtTop", tintVisual);
+                            Invoke(hostChildren, tVisualCollection!, "InsertAtTop", tintVisualV);
+                            // 临时 QI 包装用毕即释放（底层合成对象由集合与 tintVisual 代理各自持有引用）
+                            DisposeObj(tintVisualV);
+                            DisposeObj(tintVisual2);
                         }
                     }
                 }
@@ -573,20 +581,16 @@ public static class FloatScheduleWinUi11MaterialHost
                     FloatScheduleNativeBackdrop.SetHostBackdropBrush(hwnd, true);
                     ownsHostBackdrop = true;
                 }
-                // Win10 的"云母"：系统既没有壁纸笔刷也没有云母背板 → 双重亚克力。
-                //   第一层 = 窗口级亚克力（AccentPolicy，桌面模糊 + 主题着色）；
-                //   第二层 = 卡片级合成亚克力（本宿主，见上方的 blur 视觉）。
-                if (hwnd != IntPtr.Zero && material == 1 && !FloatScheduleNativeBackdrop.DwmBackdropSupported
-                    && FloatScheduleNativeBackdrop.AccentAcrylicSupported)
-                {
-                    uint argb = ((uint)255 << 24) | ((uint)tint.R << 16) | ((uint)tint.G << 8) | tint.B;
-                    bool dark = (tint.R * 0.299 + tint.G * 0.587 + tint.B * 0.114) / 255.0 < 0.5;
-                    ownsAccentUnderlay =
-                        FloatScheduleNativeBackdrop.Apply(hwnd, 1, dark, argb, intensity, 0) != FloatScheduleNativeBackdrop.ResultNone;
-                }
+                // 【Win10 云母不再叠"窗口级 AccentPolicy 亚克力"当第一层】：
+                //   那个 accent 层按整窗矩形（直角）绘制：系统给它做模糊时四角会露出方角色块；系统不给它模糊时
+                //   （远程桌面会话 / 部分显卡驱动 / DWM 透明效果受限）它直接退化成一块盖满整窗的不透明平色，
+                //   本宿主的 blur 视觉采到的就是这块平色 → 整卡「云母变平、无模糊、无圆角」（PR #15 反馈的
+                //   Win10 重启后云母效果消失）。Win10 云母与亚克力改为同一条单层路径：只靠本宿主的合成背板
+                //   （桌面 backdrop 模糊 + 合成着色 + 圆角裁剪），不再依赖窗口级 accent。
+                //   （合成宿主整体不可用时的原生回退路径仍由 FloatScheduleNativeBackdrop 使用窗口级亚克力。）
 
                 var session = new Session(topLevel, card, material, cornerRadius, syncRoot, rootChildren,
-                    container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop, ownsAccentUnderlay,
+                    container, hostVisual, blurVisual, baseBrush, clip, geometry, roundedGeometry, hwnd, ownsHostBackdrop,
                     surface, window, swapchainVisual, compositor, tintVisual, tintBrush, tintArgb);
 
                 lock (syncRoot)
@@ -710,11 +714,6 @@ public static class FloatScheduleWinUi11MaterialHost
             {
                 try { FloatScheduleNativeBackdrop.SetHostBackdropBrush(_hwnd, false); } catch { }
             }
-            if (_ownsAccentUnderlay)
-            {
-                // 归还窗口级亚克力（第一层），避免切回其它材质后窗口仍带一层桌面模糊
-                try { FloatScheduleNativeBackdrop.Apply(_hwnd, 0, false, 0, 0, 0); } catch { }
-            }
         }
 
         // ===== 反射辅助 =====
@@ -742,26 +741,38 @@ public static class FloatScheduleWinUi11MaterialHost
         }
 
         /// <summary>
-        /// 创建纯色笔刷。11.3 互操作里 <c>ICompositor.CreateColorBrush()</c> 返回裸指针（void*），
-        /// 只有 <c>CreateColorBrushWithColor(WinRTColor*)</c> 能拿到可用的 ICompositionColorBrush；
-        /// WinRTColor 是 A,R,G,B 四字节结构体，用托管内存 + Pointer.Box 传指针参数。
+        /// 创建纯色笔刷并返回 ICompositionBrush 代理。
+        /// 11.3 互操作里 <c>ICompositor.CreateColorBrushWithColor(WinRTColor*)</c> 的指针参数经反射
+        /// <c>MethodInfo.Invoke</c> 传不进去（实测 WinRT 侧读到的"颜色"是栈地址低 4 字节 → 随机颜色盖满卡片），
+        /// 改为：<c>CreateColorBrush()</c> 拿裸指针 → <c>MicroComRuntime.CreateProxyFor(ICompositionColorBrush)</c>
+        /// 包成代理 → <c>SetColor(WinRTColor)</c>（结构体按值传参，反射封送正确）。
         /// </summary>
         static unsafe object? CreateSolidBrush(object compositor, uint argb)
         {
-            if (tWinRTColor == null) { LastError = "缺少类型 WinRTColor"; return null; }
-            var mem = Marshal.AllocHGlobal(4);
-            try
+            if (tWinRTColor == null || createProxy == null || tWinRTColorA == null || tWinRTColorR == null || tWinRTColorG == null || tWinRTColorB == null)
             {
-                var p = (byte*)mem;
-                p[0] = (byte)(argb >> 24);   // A
-                p[1] = (byte)(argb >> 16);   // R
-                p[2] = (byte)(argb >> 8);    // G
-                p[3] = (byte)argb;           // B
-                var boxed = Pointer.Box(p, tWinRTColor.MakePointerType());
-                var brush = Invoke(compositor, tCompositor!, "CreateColorBrushWithColor", boxed);
-                return brush == null ? null : QI(brush, tColorBrush!);
+                LastError = "缺少类型 WinRTColor / MicroComRuntime.CreateProxyFor";
+                return null;
             }
-            finally { Marshal.FreeHGlobal(mem); }
+            var raw = Invoke(compositor, tCompositor!, "CreateColorBrush");
+            if (raw == null) return null;
+            IntPtr ptr;
+            try { ptr = (IntPtr)Pointer.Unbox(raw); } catch { return null; }
+            if (ptr == IntPtr.Zero) return null;
+            var proxy = createProxy.Invoke(null, new object[] { tColorBrush!, ptr, true });
+            if (proxy == null) return null;
+            var color = Activator.CreateInstance(tWinRTColor);
+            tWinRTColorA.SetValue(color, (byte)(argb >> 24));   // A
+            tWinRTColorR.SetValue(color, (byte)(argb >> 16));   // R
+            tWinRTColorG.SetValue(color, (byte)(argb >> 8));    // G
+            tWinRTColorB.SetValue(color, (byte)argb);           // B
+            Invoke(proxy, tColorBrush!, "SetColor", color);
+            // ISpriteVisual.SetBrush 的参数类型是 ICompositionBrush：直接传 ICompositionColorBrush 代理会被反射
+            //   拒绝（Object of type '__MicroComICompositionColorBrushProxy' cannot be converted to type
+            //   'ICompositionBrush'）→ 必须 QI 成 ICompositionBrush 代理。
+            var q = QI(proxy, tCompositionBrush!);
+            DisposeObj(proxy);
+            return q;
         }
 
         static object? QI(object? value, Type interfaceType)
