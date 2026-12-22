@@ -1,0 +1,151 @@
+// 【进程退出消散助手】一次性模式（--dissolve-snapshot <dir>）：
+// 宿主进程即将退出时（ClassIsland 的 App.Stop 不等待 Host.StopAsync，窗口会被立即销毁），
+// 插件把悬浮窗快照像素 + 屏幕几何写入临时目录并拉起本 exe；这里在原位置把卡片快照"复活"出来，
+// 再调用共享的 FloatScheduleDissolveOverlay 播完向左上粒子消散，播完关闭窗口并退出。
+using System;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Threading;
+using AdvancedTimeIsland.Shared.FloatingSchedule;
+
+namespace AdvancedTimeIsland.FloatScheduleChild;
+
+internal sealed class DissolveSnapshotWindow : Window
+{
+    private readonly string _dir;
+    private readonly Panel _root;
+    private readonly double _radius;
+    private FloatScheduleDissolveOverlay? _overlay;
+    private int _attempts;
+
+    public DissolveSnapshotWindow(string dir)
+    {
+        _dir = dir;
+        int pxW = 0, pxH = 0, x = 0, y = 0;
+        double dipW = 0, dipH = 0, radius = 0;
+        var inv = CultureInfo.InvariantCulture;
+        foreach (var raw in File.ReadAllLines(Path.Combine(dir, "meta.txt")))
+        {
+            var line = raw.Trim();
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            var k = line[..eq];
+            var v = line[(eq + 1)..];
+            switch (k)
+            {
+                case "pxW": int.TryParse(v, NumberStyles.Integer, inv, out pxW); break;
+                case "pxH": int.TryParse(v, NumberStyles.Integer, inv, out pxH); break;
+                case "x": int.TryParse(v, NumberStyles.Integer, inv, out x); break;
+                case "y": int.TryParse(v, NumberStyles.Integer, inv, out y); break;
+                case "dipW": double.TryParse(v, NumberStyles.Float, inv, out dipW); break;
+                case "dipH": double.TryParse(v, NumberStyles.Float, inv, out dipH); break;
+                case "radius": double.TryParse(v, NumberStyles.Float, inv, out radius); break;
+            }
+        }
+        if (pxW < 8 || pxH < 8 || dipW < 8 || dipH < 8)
+            throw new InvalidDataException("ATI dissolve snapshot: bad meta");
+        _radius = radius;
+        var bytes = File.ReadAllBytes(Path.Combine(dir, "snapshot.bgra"));
+        if (bytes.Length != pxW * pxH * 4)
+            throw new InvalidDataException("ATI dissolve snapshot: bad pixel size");
+        var dpi = new Vector(96.0 * pxW / dipW, 96.0 * pxH / dipH);
+        var bmp = new WriteableBitmap(new PixelSize(pxW, pxH), dpi, PixelFormat.Bgra8888, AlphaFormat.Premul);
+        using (var fb = bmp.Lock())
+        {
+            unsafe
+            {
+                byte* dstBase = (byte*)fb.Address;
+                fixed (byte* srcBase = bytes)
+                {
+                    int rowBytes = pxW * 4;
+                    for (int row = 0; row < pxH; row++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (long)row * rowBytes,
+                            dstBase + (long)row * fb.RowBytes,
+                            fb.RowBytes,
+                            rowBytes);
+                    }
+                }
+            }
+        }
+        _root = new Panel { Width = dipW, Height = dipH, IsHitTestVisible = false };
+        _root.Children.Add(new Image
+        {
+            Source = bmp,
+            Width = dipW,
+            Height = dipH,
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+        });
+
+        Title = "";
+        ShowInTaskbar = false;
+        ShowActivated = false;
+        CanResize = false;
+        SizeToContent = SizeToContent.Manual;
+        Width = dipW;
+        Height = dipH;
+        MinWidth = 0;
+        MinHeight = 0;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Position = new PixelPoint(x, y);
+        Background = Brushes.Transparent;
+        Topmost = true;
+        IsHitTestVisible = false;
+        TransparencyLevelHint = new[]
+        {
+            WindowTransparencyLevel.Transparent,
+            WindowTransparencyLevel.None,
+        };
+#if NET10_0_OR_GREATER
+        WindowDecorations = WindowDecorations.None;
+#else
+        SystemDecorations = SystemDecorations.None;
+#endif
+        Content = _root;
+        Opened += (_, _) => DispatcherTimer.RunOnce(TryStartOnce, TimeSpan.FromMilliseconds(40));
+    }
+
+    private void TryStartOnce()
+    {
+        if (_overlay != null) return;
+        try
+        {
+            _overlay = FloatScheduleDissolveOverlay.TryStart(
+                this,
+                _root,
+                () => { try { Hide(); } catch { } },
+                () => FinishAndShutdown(),
+                cornerRadiusDip: _radius);
+        }
+        catch { _overlay = null; }
+        if (_overlay == null)
+        {
+            if (Interlocked.Increment(ref _attempts) < 6)
+            {
+                DispatcherTimer.RunOnce(TryStartOnce, TimeSpan.FromMilliseconds(120));
+                return;
+            }
+            FinishAndShutdown();
+        }
+    }
+
+    private void FinishAndShutdown()
+    {
+        try { _overlay?.Cancel(); } catch { }
+        try { Directory.Delete(_dir, true); } catch { }
+        if (Application.Current?.ApplicationLifetime is ClassicDesktopStyleApplicationLifetime desktop)
+        {
+            try { desktop.Shutdown(); return; } catch { }
+        }
+        Environment.Exit(0);
+    }
+}

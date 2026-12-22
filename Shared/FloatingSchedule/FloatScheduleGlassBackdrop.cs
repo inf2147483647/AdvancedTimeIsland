@@ -114,6 +114,18 @@ public sealed class FloatScheduleGlassBackdrop
     ImageBrush? _brush;              // 背景画笔（整幅位图直接铺满卡片）
     Border? _layer;                  // 最近一次 Apply 挂进可视树的那个 Border（刷新时就地换 Background）
 
+    // ===== 背景色格表（液态玻璃上的文字"逐字自动黑/白反色"用）=====
+    // 采样线程把「实际可见的卡片背景」（折射结果叠在实时桌面上）降采样成 64×N 的色格，随帧发布；
+    // UI 线程 Commit 时整表换新。读写各自线程，经 _frameLock 交接。
+    const int ColorMapWidth = 64;
+    int _mapW, _mapH;
+    byte[]? _mapR, _mapG, _mapB;
+    // ready 槽位里随帧一起发布的色格表（采样线程写、UI Commit 取，受 _frameLock 保护）
+    byte[]? _readyMapR, _readyMapG, _readyMapB;
+    int _readyMapW, _readyMapH;
+    // 色格表缓冲复用（长度 ≥ 当前格子数即可复用，避免每帧分配）
+    byte[]? _spareMapR, _spareMapG, _spareMapB;
+
     /// <summary>用户"阻止截图"是否开启（由宿主 / 子进程在每次采样前同步）。</summary>
     public bool PreventCapture { get; set; }
 
@@ -134,6 +146,9 @@ public sealed class FloatScheduleGlassBackdrop
     {
         _brush = null;
         _layer = null;
+        // 背景色格表同步作废：自适应文字回退到主题色，等新帧提交后再按新背景反色
+        _mapW = _mapH = 0;
+        _mapR = _mapG = _mapB = null;
         // 作废“上一帧已覆盖的屏幕矩形”签名，下次必须重新抓帧，不能按静止复用旧帧。
         _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
         // 桌面层：作废"静止画面签名"，下次采样必须重新折射一次（显示出来后尺寸/位置可能已变）
@@ -143,6 +158,9 @@ public sealed class FloatScheduleGlassBackdrop
             // 未提交的帧直接回收给采样线程复用（尺寸不符时 EnsureBuffers 会自行丢弃）
             if (_ready != null && _spare == null) { _spare = _ready; _spareW = _readyW; _spareH = _readyH; }
             _ready = null;
+            // 未提交帧的色格表一并作废（旧表不再对应任何可用背景）
+            _readyMapR = _readyMapG = _readyMapB = null;
+            _readyMapW = _readyMapH = 0;
         }
     }
 
@@ -696,16 +714,45 @@ public sealed class FloatScheduleGlassBackdrop
 
     // 把折射结果放进 _ready 槽位（锁内只做指针交换）。旧 ready 若还没被取走就回收——只展示最新一帧。
     // 缓冲比卡片大（四边外扩 pad），因此把卡片子矩形的偏移/尺寸一起交给 UI 线程，提交时按行抽取。
+    // 色格表也在这里用「折射帧叠在抓屏源上」的可见结果一并算好、随帧发布（不能在 UI 线程只读折射帧：
+    // 折射帧开了 transparentCenter，中部是清零的透明黑，只读它会整块误判成纯黑背景）。
     void PublishFrame(int w, int h, int padX, int padY, int cardW, int cardH)
     {
+        // 几何兜底必须与 Commit 里的完全一致：色格表和位图用同一块卡片矩形
+        if (cardW < 4 || cardH < 4 || padX < 0 || padY < 0 || padX + cardW > w || padY + cardH > h)
+        { padX = padY = 0; cardW = w; cardH = h; }
+        int mw = ColorMapWidth;
+        int mh = Math.Clamp((int)Math.Round(mw * (double)cardH / cardW), 8, 96);
+        int len = mw * mh;
+        byte[]? mapR = null, mapG = null, mapB = null;
+        lock (_frameLock)
+        {
+            if (_spareMapR != null && _spareMapG != null && _spareMapB != null)
+            {
+                if (_spareMapR.Length >= len && _spareMapG.Length >= len && _spareMapB.Length >= len)
+                {
+                    mapR = _spareMapR; mapG = _spareMapG; mapB = _spareMapB;
+                }
+                _spareMapR = _spareMapG = _spareMapB = null;   // 太小就丢弃，下面按当前格子数新分配
+            }
+        }
+        mapR ??= new byte[len]; mapG ??= new byte[len]; mapB ??= new byte[len];
+        // 锁外计算（避免长时间持锁挡住 UI 线程 Commit）
+        BuildColorMap(_capBuf!, _workBuf!, w, h, padX, padY, cardW, cardH, mapR, mapG, mapB, mw, mh);
         lock (_frameLock)
         {
             if (_ready != null) { _spare = _ready; _spareW = _readyW; _spareH = _readyH; }
+            // 上一帧还没被 Commit 取走 → 它的色格表也过时了，归还复用
+            if (_readyMapR != null && _readyMapG != null && _readyMapB != null &&
+                _spareMapR == null && _readyMapR.Length == mapR.Length)
+            { _spareMapR = _readyMapR; _spareMapG = _readyMapG; _spareMapB = _readyMapB; }
             _ready = _workBuf;
             _readyW = w;
             _readyH = h;
             _readyPadX = padX; _readyPadY = padY;
             _readyCardW = cardW; _readyCardH = cardH;
+            _readyMapR = mapR; _readyMapG = mapG; _readyMapB = mapB;
+            _readyMapW = mw; _readyMapH = mh;
         }
         _workBuf = null;   // 已交出，下一帧从 _spare 取或新分配
     }
@@ -746,6 +793,8 @@ public sealed class FloatScheduleGlassBackdrop
     {
         byte[]? buf;
         int bw, bh, padX, padY, cardW, cardH;
+        byte[]? mapR, mapG, mapB;
+        int mapW, mapH;
         // 只交换指针：采样线程此刻可能正在 BitBlt/折射（不持此锁），绝不会把 UI 卡住。
         lock (_frameLock)
         {
@@ -754,6 +803,10 @@ public sealed class FloatScheduleGlassBackdrop
             padX = _readyPadX; padY = _readyPadY;
             cardW = _readyCardW; cardH = _readyCardH;
             _ready = null;
+            mapR = _readyMapR; mapG = _readyMapG; mapB = _readyMapB;
+            mapW = _readyMapW; mapH = _readyMapH;
+            _readyMapR = _readyMapG = _readyMapB = null;
+            _readyMapW = _readyMapH = 0;
         }
         if (buf == null || bw < 4 || bh < 4) return false;
         // 几何兜底：尺寸异常时按"缓冲 == 卡片"处理，宁可少一层外扩也不要错位
@@ -775,6 +828,19 @@ public sealed class FloatScheduleGlassBackdrop
                     Marshal.Copy(buf, ((padY + y) * bw + padX) * 4, fb.Address + y * fb.RowBytes, cardW * 4);
             }
         }
+        // 背景色格表随帧一起发布：采样线程已按「折射帧叠在实时桌面抓屏源上」的可见结果算好，
+        // 这里只换指针并归还旧表复用（绝不能只读折射缓冲：透明中心是清零的黑，会整块误判成纯黑）。
+        if (mapR != null && mapG != null && mapB != null && mapW > 0 && mapH > 0 &&
+            mapR.Length >= mapW * mapH && mapG.Length >= mapW * mapH && mapB.Length >= mapW * mapH)
+        {
+            lock (_frameLock)
+            {
+                var oldR = _mapR; var oldG = _mapG; var oldB = _mapB;
+                if (oldR != null && oldG != null && oldB != null && oldR.Length == mapR.Length && _spareMapR == null)
+                { _spareMapR = oldR; _spareMapG = oldG; _spareMapB = oldB; }
+            }
+            _mapR = mapR; _mapG = mapG; _mapB = mapB; _mapW = mapW; _mapH = mapH;
+        }
         // 重建画笔（同一张位图）→ 保证 Background 变更触发重绘，且不需要任何内容树重建。
         // 位图尺寸 == 卡片区域 → 不需要 SourceRect，整幅铺满即可（Border 的 CornerRadius 负责圆角）。
         _brush = new ImageBrush(_bmp) { Stretch = Stretch.Fill };
@@ -783,6 +849,103 @@ public sealed class FloatScheduleGlassBackdrop
 
         // 缓冲归还采样线程复用（此时上传已完成，双方不再同时触碰这块内存）
         lock (_frameLock) { _spare = buf; _spareW = bw; _spareH = bh; }
+        return true;
+    }
+
+    /// <summary>
+    /// 【采样线程】把「实际可见的卡片背景」合成后降采样成色格表（每格 3×3 均匀取样求平均 RGB）。
+    /// 关键：折射帧开了 transparentCenter（中部全透明、直接露出真实桌面），因此卡片内可见背景 =
+    /// 折射结果（预乘 BGRA，按 src-over）叠在实时桌面抓屏源上 ——
+    /// 边缘折射带 alpha≈255 → 取折射色；中部 alpha=0 → 取抓屏源色（窗口透明处露出的就是它）。
+    /// 若只读折射缓冲，中部全是清零的透明黑 (0,0,0,0)，整卡会被误判成"纯黑背景"，文字只会永远选白字。
+    /// 只扫卡片内 9×格子数个点（约 2~3 万次读字节），不做全图像素遍历，120Hz 采样也无压力。
+    /// </summary>
+    static void BuildColorMap(byte[] src, byte[] dst, int bw, int bh, int padX, int padY, int cardW, int cardH,
+        byte[] mr, byte[] mg, byte[] mb, int mw, int mh)
+    {
+        if (src == null || dst == null || mr == null || mg == null || mb == null) return;
+        if (bw <= 0 || bh <= 0 || cardW <= 0 || cardH <= 0 || mw <= 0 || mh <= 0) return;
+        int len = mw * mh;
+        if (mr.Length < len || mg.Length < len || mb.Length < len) return;
+        int srcLen = Math.Min(src.Length, dst.Length);
+        if (srcLen < bw * bh * 4) return;
+        int maxX = padX + cardW - 1, maxY = padY + cardH - 1;
+        for (int my = 0; my < mh; my++)
+        {
+            int y0 = padY + my * cardH / mh;
+            int y1 = padY + (my + 1) * cardH / mh;
+            if (y1 <= y0) y1 = y0 + 1;
+            for (int mx = 0; mx < mw; mx++)
+            {
+                int x0 = padX + mx * cardW / mw;
+                int x1 = padX + (mx + 1) * cardW / mw;
+                if (x1 <= x0) x1 = x0 + 1;
+                int sr = 0, sg = 0, sb = 0;
+                for (int sy = 0; sy < 3; sy++)
+                {
+                    int y = y0 + (y1 - y0) * (2 * sy + 1) / 6;
+                    if (y > maxY) y = maxY;
+                    int row = y * bw * 4;
+                    for (int sx = 0; sx < 3; sx++)
+                    {
+                        int x = x0 + (x1 - x0) * (2 * sx + 1) / 6;
+                        if (x > maxX) x = maxX;
+                        int o = row + x * 4;
+                        // 折射帧：预乘 BGRA（透明中心 = 0；边缘折射带 alpha≈255）
+                        int ba = dst[o + 3];
+                        int bb = dst[o], bg = dst[o + 1], br = dst[o + 2];
+                        if (ba < 255)
+                        {
+                            // 半透明/全透明处（透明中心 + 圆角外）透出的是实时桌面抓屏源（不透明 BGRA）
+                            int inv = 255 - ba;
+                            br += (src[o + 2] * inv + 127) / 255;
+                            bg += (src[o + 1] * inv + 127) / 255;
+                            bb += (src[o] * inv + 127) / 255;
+                        }
+                        sb += bb; sg += bg; sr += br;
+                    }
+                }
+                int idx = my * mw + mx;
+                mr[idx] = (byte)(sr / 9);
+                mg[idx] = (byte)(sg / 9);
+                mb[idx] = (byte)(sb / 9);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【UI 线程】取卡片坐标（归一化 0~1）某矩形区域内的平均背景色（RGB 0~255）。
+    /// 用于逐字判断文字背景深浅；数据来自最近一次 Commit 的折射帧，没有内容时返回 false。
+    /// </summary>
+    public bool TrySampleAverageColor(double nx0, double ny0, double nx1, double ny1, out double r, out double g, out double b)
+    {
+        r = g = b = 0;
+        var mr = _mapR; var mg = _mapG; var mb = _mapB;
+        int mw = _mapW, mh = _mapH;
+        if (mr == null || mg == null || mb == null || mw <= 0 || mh <= 0) return false;
+        if (double.IsNaN(nx0) || double.IsNaN(ny0) || double.IsNaN(nx1) || double.IsNaN(ny1)) return false;
+        if (nx1 < nx0) (nx0, nx1) = (nx1, nx0);
+        if (ny1 < ny0) (ny0, ny1) = (ny1, ny0);
+        nx0 = Math.Clamp(nx0, 0.0, 1.0); nx1 = Math.Clamp(nx1, 0.0, 1.0);
+        ny0 = Math.Clamp(ny0, 0.0, 1.0); ny1 = Math.Clamp(ny1, 0.0, 1.0);
+        int x0 = Math.Clamp((int)Math.Floor(nx0 * mw), 0, mw - 1);
+        int x1 = Math.Clamp((int)Math.Ceiling(nx1 * mw) - 1, 0, mw - 1);
+        int y0 = Math.Clamp((int)Math.Floor(ny0 * mh), 0, mh - 1);
+        int y1 = Math.Clamp((int)Math.Ceiling(ny1 * mh) - 1, 0, mh - 1);
+        if (x1 < x0) x1 = x0;
+        if (y1 < y0) y1 = y0;
+        int sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (int y = y0; y <= y1; y++)
+        {
+            int row = y * mw;
+            for (int x = x0; x <= x1; x++)
+            {
+                int i = row + x;
+                sr += mr[i]; sg += mg[i]; sb += mb[i]; cnt++;
+            }
+        }
+        if (cnt == 0) return false;
+        r = (double)sr / cnt; g = (double)sg / cnt; b = (double)sb / cnt;
         return true;
     }
 }

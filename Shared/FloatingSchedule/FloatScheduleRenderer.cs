@@ -28,6 +28,8 @@ public sealed class FloatScheduleProgressRefs
     public List<Border> SeparatorLines { get; } = new();
     /// <summary>FPS 角标文本（模型 ShowFps=true 时非空；宿主每帧按"渲染/无等待"更新 Text）。</summary>
     public TextBlock? FpsText { get; set; }
+    /// <summary>参与液态玻璃"逐字自动黑/白反色"的文本条目（AutoContrastText=false 或全为自定义色时为空）。</summary>
+    public List<FloatScheduleAdaptiveText> AdaptiveTexts { get; } = new();
 }
 
 public static class FloatScheduleRenderer
@@ -121,6 +123,7 @@ public static class FloatScheduleRenderer
                 Margin = new Thickness(10, 6)
             };
             SetFamily(noClass);
+            AdaptText(noClass, m.PlaceholderText, subFg, 0, m, refs);
             if (m.ShowTomorrow)
             {
                 var tomorrowEmptyPanel = new Grid
@@ -184,6 +187,7 @@ public static class FloatScheduleRenderer
             Margin = new Thickness(0, 0, 0, 4)
         };
         SetFamily(header1);
+        AdaptText(header1, "课程", textFg, 0, m, refs);
         Grid.SetColumn(header1, 0); Grid.SetRow(header1, headerRowIdx); grid.Children.Add(header1);
         var header2 = new TextBlock
         {
@@ -195,6 +199,7 @@ public static class FloatScheduleRenderer
             Margin = new Thickness(0, 0, 0, 4)
         };
         SetFamily(header2);
+        AdaptText(header2, "时间", textFg, 0, m, refs);
         Grid.SetColumn(header2, 1); Grid.SetRow(header2, headerRowIdx); grid.Children.Add(header2);
 
         // 表头下分隔线
@@ -222,6 +227,8 @@ public static class FloatScheduleRenderer
 
             double rowMarginV = 2 * rowSpacingFactor;
             bool hasRowBg = isCurrent || (m.ZebraStriped && i % 2 == 1);
+            // 该行文字下方的半透明着色底（自适应反色采样时用来还原真实背景）
+            uint rowOverlayArgb = isCurrent ? m.HighlightArgb : (m.ZebraStriped && i % 2 == 1 ? m.ZebraRowArgb : 0);
             // ---- 着色层（位于底板/材质层之上、文本层之下）----
             // 高亮与斑马底统一画在这一层：整行跨"课程 + 时间"两列铺满，且覆盖完整行高；
             // 文本控件自身不再携带背景（旧实现各自的 Background 只能覆盖 Auto 列宽的文字，断成两块）。
@@ -259,6 +266,8 @@ public static class FloatScheduleRenderer
                 Margin = new Thickness(0, 0, 8, 0)
             };
             SetFamily(courseTb);
+            // 学科分色命中 = 自定义颜色，保持原色不参与自动反色
+            if (row.SubjectColorArgb == 0) AdaptText(courseTb, row.Course, textFg, rowOverlayArgb, m, refs);
             Grid.SetColumn(courseTb, 0); Grid.SetRow(courseTb, 0);
             coursePanel.Children.Add(courseTb);
 
@@ -280,6 +289,7 @@ public static class FloatScheduleRenderer
                     Margin = new Thickness(8, 0, 0, 0)
                 };
                 SetFamily(teacherTb);
+                AdaptText(teacherTb, row.Teacher, subFg, rowOverlayArgb, m, refs);
                 Grid.SetColumn(teacherTb, 1);
                 Grid.SetRow(teacherTb, 0);
                 coursePanel.Children.Add(teacherTb);
@@ -312,6 +322,7 @@ public static class FloatScheduleRenderer
                 Margin = new Thickness(0, rowMarginV, 0, rowMarginV)
             };
             SetFamily(timeTb);
+            AdaptText(timeTb, row.TimeText, textFg, rowOverlayArgb, m, refs);
             Grid.SetColumn(timeTb, 1);
             Grid.SetRow(timeTb, rIdx);
             grid.Children.Add(timeTb);
@@ -340,6 +351,7 @@ public static class FloatScheduleRenderer
                     Margin = new Thickness(0, 3 * rowSpacingFactor, 0, 3 * rowSpacingFactor)
                 };
                 SetFamily(breakTb);
+                AdaptText(breakTb, currentBreak.Name, subFg, m.BreakRowBackgroundArgb, m, refs);
                 var breakCellL = new Border { Child = breakTb };
                 Grid.SetColumn(breakCellL, 0);
                 Grid.SetRow(breakCellL, brIdx);
@@ -355,6 +367,7 @@ public static class FloatScheduleRenderer
                     Margin = new Thickness(0, 3 * rowSpacingFactor, 0, 3 * rowSpacingFactor)
                 };
                 SetFamily(breakTimeTb);
+                AdaptText(breakTimeTb, currentBreak.TimeText, subFg, m.BreakRowBackgroundArgb, m, refs);
                 var breakCellR = new Border { Child = breakTimeTb };
                 Grid.SetColumn(breakCellR, 1);
                 Grid.SetRow(breakCellR, brIdx);
@@ -452,13 +465,14 @@ public static class FloatScheduleRenderer
             var row = m.Rows[i];
             var isCurrent = i == currentClassIndex;
             IBrush colBg = Brushes.Transparent;
-            if (m.ZebraStriped && i % 2 == 1) colBg = zebraBrush;
-            if (isCurrent) colBg = highlightBg;
+            uint colOverlayArgb = 0;
+            if (m.ZebraStriped && i % 2 == 1) { colBg = zebraBrush; colOverlayArgb = m.ZebraRowArgb; }
+            if (isCurrent) { colBg = highlightBg; colOverlayArgb = m.HighlightArgb; }
             var col = new Border
             {
                 Background = colBg,
                 Padding = new Thickness(2, 2, 2, 2),
-                Child = BuildCourseColumn(row, isCurrent, m, fontSize, familyAv, textFg, subFg, accentColor, refs)
+                Child = BuildCourseColumn(row, isCurrent, m, fontSize, familyAv, textFg, subFg, accentColor, refs, colOverlayArgb)
             };
             cells.Add(col);
             if (currentBreak != null && i == currentBreak.AfterClassIndex)
@@ -484,7 +498,7 @@ public static class FloatScheduleRenderer
     }
 
     private static Control BuildCourseColumn(FloatScheduleRowModel row, bool isCurrent, FloatScheduleRenderModel m, int fontSize,
-        FontFamily? familyAv, IBrush textFg, IBrush subFg, Color accentColor, FloatScheduleProgressRefs refs)
+        FontFamily? familyAv, IBrush textFg, IBrush subFg, Color accentColor, FloatScheduleProgressRefs refs, uint overlayArgb)
     {
         void SetF(TextBlock tb) { if (familyAv != null) tb.FontFamily = familyAv; }
         var panel = new StackPanel { Orientation = Orientation.Vertical, Spacing = 2, HorizontalAlignment = HorizontalAlignment.Center };
@@ -498,14 +512,17 @@ public static class FloatScheduleRenderer
             TextAlignment = TextAlignment.Center,
         };
         SetF(courseTb);
+        if (row.SubjectColorArgb == 0) AdaptText(courseTb, row.Course, textFg, overlayArgb, m, refs);
         panel.Children.Add(courseTb);
         var timeTb = new TextBlock { Text = row.TimeText, FontSize = Math.Max(8, fontSize - 1), Foreground = textFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center };
         SetF(timeTb);
+        AdaptText(timeTb, row.TimeText, textFg, overlayArgb, m, refs);
         panel.Children.Add(timeTb);
         if (!string.IsNullOrEmpty(row.Teacher))
         {
             var teacherTb = new TextBlock { Text = row.Teacher, FontSize = Math.Max(8, fontSize - 3), Foreground = subFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center };
             SetF(teacherTb);
+            AdaptText(teacherTb, row.Teacher, subFg, overlayArgb, m, refs);
             panel.Children.Add(teacherTb);
         }
         if (isCurrent)
@@ -520,6 +537,12 @@ public static class FloatScheduleRenderer
     private static Control BuildBreakColumn(FloatScheduleBreakModel br, int fontSize, IBrush subFg, FloatScheduleRenderModel m, FloatScheduleProgressRefs refs, FontFamily? familyAv)
     {
         var bg = new SolidColorBrush(FromArgb(m.BreakRowBackgroundArgb));
+        var breakNameTb = new TextBlock { Text = br.Name, FontSize = Math.Max(8, fontSize - 1), Foreground = subFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center };
+        var breakTimeTb = new TextBlock { Text = br.TimeText, FontSize = Math.Max(8, fontSize - 1), Foreground = subFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center };
+        SetF2(breakNameTb, familyAv);
+        SetF2(breakTimeTb, familyAv);
+        AdaptText(breakNameTb, br.Name, subFg, m.BreakRowBackgroundArgb, m, refs);
+        AdaptText(breakTimeTb, br.TimeText, subFg, m.BreakRowBackgroundArgb, m, refs);
         var panel = new Border
         {
             Background = bg,
@@ -530,8 +553,8 @@ public static class FloatScheduleRenderer
                 Spacing = 2,
                 Children =
                 {
-                    SetF2(new TextBlock { Text = br.Name, FontSize = Math.Max(8, fontSize - 1), Foreground = subFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center }, familyAv),
-                    SetF2(new TextBlock { Text = br.TimeText, FontSize = Math.Max(8, fontSize - 1), Foreground = subFg, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center }, familyAv),
+                    breakNameTb,
+                    breakTimeTb,
                 }
             }
         };
@@ -542,6 +565,17 @@ public static class FloatScheduleRenderer
     }
 
     private static TextBlock SetF2(TextBlock tb, FontFamily? familyAv) { if (familyAv != null) tb.FontFamily = familyAv; return tb; }
+
+    /// <summary>
+    /// 液态玻璃「逐字自动反色」：模型开启 AutoContrastText（材质=液态玻璃且未开启全局自定义字体颜色）时，
+    /// 把 TextBlock 拆成逐字 Run 并登记到 refs.AdaptiveTexts，由宿主在背景提交 / 布局完成后按背景深浅逐字刷黑/白；
+    /// 未开启时保持原 Text 与原文字色，完全走旧路径。
+    /// </summary>
+    private static void AdaptText(TextBlock tb, string? text, IBrush fallbackBrush, uint overlayArgb, FloatScheduleRenderModel m, FloatScheduleProgressRefs refs)
+    {
+        if (!m.AutoContrastText) return;
+        FloatScheduleAdaptiveText.MakeAdaptive(tb, text, fallbackBrush, overlayArgb, refs);
+    }
 
     /// <summary>"明日时间表"标题标识（强调色加粗）。</summary>
     public static TextBlock CreateTomorrowTitle(int fontSize, IBrush accentBrush)

@@ -18,6 +18,8 @@ internal static class Program
     // ===== 解析后的命令行参数（App/Window 读取）=====
     public static string HostDir { get; private set; } = "";
     public static string PipeName { get; private set; } = FloatScheduleIpc.PipeName;
+    /// <summary>【进程退出消散助手】非空 = 无管道一次性模式：读取该目录的 snapshot.bgra/meta.txt，在原位播完粒子消散后退出。</summary>
+    public static string SnapshotDir { get; private set; } = "";
     public static int ParentPid { get; private set; } = -1;
     /// <summary>跟随启停（初始值来自 --follow-lifetime；运行中以 settings 消息热更新，看门狗触发时读最新值）。</summary>
     public static volatile bool FollowHostLifetime = true;
@@ -154,7 +156,9 @@ internal static class Program
             catch { }
 
             // ⑤ 单实例保护（Mutex 仅启动时获取；"单实例保护"设置变化无需重启，自下次启动生效）
-            if (SingleInstance)
+            //   退出消散助手模式不参与单实例（与主悬浮窗子进程并存，播完即退）
+            bool snapshotMode = !string.IsNullOrEmpty(SnapshotDir);
+            if (SingleInstance && !snapshotMode)
             {
                 if (!TryAcquireSingleInstanceLock())
                     return FloatScheduleIpc.ExitCodeAnotherInstance;
@@ -162,7 +166,7 @@ internal static class Program
 
             // ⑤b 宿主存活看门狗：OpenProcess(SYNCHRONIZE) 句柄式等待（正常退出/崩溃/被强杀都会 signaled；
             //     句柄在宿主死亡时不会因 PID 复用误判），双保险等待宿主全局 Mutex abandoned。
-            StartHostWatchdog();
+            if (!snapshotMode) StartHostWatchdog();
 
             // ⑥ 启动 Avalonia（单独方法：此处才 JIT Avalonia 类型）
             return RunAvalonia(args);
@@ -257,9 +261,10 @@ internal static class Program
                 // 宿主下传的"期望 Avalonia 大版本"（宿主插件的编译目标）。仅在自校验**读不到**宿主
                 // Avalonia 文件版本、或与自身编译目标冲突时用于加严判定，正常时以自身编译目标为准。
                 case "--avalonia-major" when i + 1 < args.Length && int.TryParse(args[i + 1], out var avm): HostExpectedAvaloniaMajor = avm; i++; break;
+                case "--dissolve-snapshot" when i + 1 < args.Length: SnapshotDir = args[++i]; break;
             }
         }
-        return !string.IsNullOrEmpty(PipeName);
+        return !string.IsNullOrEmpty(PipeName) || !string.IsNullOrEmpty(SnapshotDir);
     }
 
     // ===================== 单实例 =====================
@@ -326,11 +331,18 @@ internal static class Program
         if (FloatScheduleApp.IsPipeConnectedNow()) return;
         if (FollowHostLifetime)
         {
-            try { FloatScheduleApp.RequestExitGracefully(); } catch { }
-            // 兜底：Shutdown 已切 UI 线程异步执行；若 UI 线程卡死无法完成 → 3 秒后强制退出
+            try
+            {
+                // 已在播退出消散（宿主退出前发了 Shutdown{Dissolve}）：不要打断，播完会自行退出
+                if (FloatScheduleApp.IsExitDissolveInProgress()) return;
+                // 【进程即将退出】宿主消失 → 子进程退出前先把悬浮窗粒子消散播完
+                FloatScheduleApp.RequestExitWithDissolve();
+            }
+            catch { }
+            // 兜底：Shutdown/消散已切 UI 线程异步执行；若 UI 线程卡死无法完成 → 6.5 秒后强制退出（消散最长约 3.4s）
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                try { Thread.Sleep(3000); } catch { }
+                try { Thread.Sleep(6500); } catch { }
                 Environment.Exit(0);
             });
             return;

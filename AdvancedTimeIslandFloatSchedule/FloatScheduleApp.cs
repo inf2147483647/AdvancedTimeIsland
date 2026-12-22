@@ -30,6 +30,15 @@ internal class FloatScheduleApp : Application
     {
         if (ApplicationLifetime is ClassicDesktopStyleApplicationLifetime desktop)
         {
+            // 【进程退出消散助手】一次性模式：在原位显示宿主卡片快照并播完粒子消散后退出
+            if (!string.IsNullOrEmpty(Program.SnapshotDir))
+            {
+                var snap = new DissolveSnapshotWindow(Program.SnapshotDir);
+                desktop.MainWindow = snap;
+                snap.Show();
+                base.OnFrameworkInitializationCompleted();
+                return;
+            }
             var w = new FloatScheduleChildWindow();
             MainWindow = w;
             desktop.MainWindow = w;
@@ -71,6 +80,23 @@ internal class FloatScheduleApp : Application
 
     /// <summary>管道当前是否连接（看门狗误报守卫：连接中 = 宿主必然存活）。</summary>
     public static bool IsPipeConnectedNow() => MainWindow?.PipeConnected == true;
+
+    /// <summary>是否正在执行「进程即将退出」的粒子消散（宿主看门狗此时不得立即 Shutdown/Exit）。</summary>
+    public static bool IsExitDissolveInProgress() => MainWindow?.IsExitDissolveInProgress == true;
+
+    /// <summary>宿主退出：退出前先播粒子消散再退出（不可播则立即优雅退出）。可从后台看门狗线程调用。</summary>
+    public static void RequestExitWithDissolve()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                if (MainWindow != null) { MainWindow.PlayExitDissolveAndExit(); return; }
+            }
+            catch { }
+            RequestExitGracefully();
+        });
+    }
 
     /// <summary>宿主退出（跟随启停=开）：优雅关窗退出。可能从后台看门狗线程调用 → 必须切 UI 线程。</summary>
     public static void RequestExitGracefully()

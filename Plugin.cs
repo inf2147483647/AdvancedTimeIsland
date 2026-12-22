@@ -632,6 +632,9 @@ public class Plugin : PluginBase
         //  以便启动兜底能从容器里取到同一个实例（见下方 KickFloatingScheduleStartFallback）。
         services.AddSingleton<Services.FloatingScheduleService>();
         services.AddHostedService(sp => sp.GetRequiredService<Services.FloatingScheduleService>());
+        // 内置悬浮窗状态时，向 ClassIsland 宿主托盘菜单顶层插入「AdvancedTimeIsland」快捷入口
+        //（独立悬浮窗有子进程自带托盘菜单，内置悬浮窗没有，靠该项提供层级/隐藏/复位/设置等快捷操作）。
+        services.AddHostedService<Services.BuiltInFloatScheduleTrayMenuService>();
         // 宿主窗口防隐藏（"规避拦截"里的"保护宿主窗口"）：50ms 自检宿主 HWND，被外部隐藏/移屏时恢复。
         services.AddHostedService<Services.HostWindowGuardService>();
         KickFloatingScheduleStartFallback();
