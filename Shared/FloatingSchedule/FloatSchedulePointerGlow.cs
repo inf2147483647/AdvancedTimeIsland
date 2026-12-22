@@ -19,8 +19,9 @@ namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 ///  · 位置在**渲染时**取系统光标 + 窗口当前位置换算成本地坐标，与窗口合成同一帧上屏（0 延迟）；
 ///  · 动画状态由 8ms 定时器推进（悬停淡入淡出 / 按下缓动 / 粒子寿命），只调 InvalidateVisual，
 ///    不触发布局，也不新增可视层的位图开销；
-///  · 挂在卡片外层（材质层之外），因此不受卡片内容每 5 秒整表重建的影响；
-///  · 圆角裁剪、卡片不透明度（悬停淡化 / 贴边滑出）都跟随卡片。
+///  · 住在材质网格里、内容（文本）层正下方：光晕与粒子透出玻璃但不会盖住文字；
+///    材质 Apply 每次重建网格时会把它重新插回新网格，因此不受卡片内容整表重建的影响；
+///  · 圆角裁剪由自身 Clip 负责；卡片不透明度（悬停淡化 / 贴边滑出 / 果冻缩放）作为卡片子级自动继承。
 /// 粒子位置以**屏幕坐标**存储：相对桌面漂移，窗口移动不会拖着粒子走，飘出卡片后只停止绘制。
 /// </summary>
 public sealed class FloatSchedulePointerGlow : Control
@@ -70,7 +71,6 @@ public sealed class FloatSchedulePointerGlow : Control
     bool _enabled;
     uint _tintArgb = 0xFFFFFFFF;
     IBrush? _glowBrush;
-    Control? _opacitySource;
 
     // 圆角裁剪几何缓存（尺寸 / 圆角不变时复用）
     double _cornerRadius;
@@ -132,13 +132,6 @@ public sealed class FloatSchedulePointerGlow : Control
             UpdateClip(Bounds.Size);   // 已布局时立即生效；未布局则由下一次 Arrange 按 finalSize 设置
             InvalidateVisual();
         }
-    }
-
-    /// <summary>不透明度的跟随源（通常是卡片 Border）：悬停淡化 / 贴边滑出时一起变淡。</summary>
-    public Control? OpacitySource
-    {
-        get => _opacitySource;
-        set => _opacitySource = value;
     }
 
     protected override Size MeasureOverride(Size availableSize) => default;
@@ -218,8 +211,6 @@ public sealed class FloatSchedulePointerGlow : Control
             _pressTime = GlowPressDuration;
             return;
         }
-        if (_opacitySource != null && Math.Abs(Opacity - _opacitySource.Opacity) > 0.001)
-            Opacity = _opacitySource.Opacity;
 
         long now = Environment.TickCount64;
         double dt = _lastTick == 0 ? 0.016 : Math.Clamp((now - _lastTick) / 1000.0, 0.001, 0.2);

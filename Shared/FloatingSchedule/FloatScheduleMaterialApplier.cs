@@ -21,6 +21,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.VisualTree;
 
 namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 
@@ -85,12 +86,17 @@ public static class FloatScheduleMaterialApplier
     ///   macOS 26+ → Apple Liquid Glass（NSGlassEffectView，见 FloatScheduleMacGlassHost）；
     ///   鸿蒙 API 26+ → 官方「沉浸光感」系统材质（uiMaterial.ImmersiveMaterial，见 FloatScheduleHarmonyGlassHost）。
     ///   系统不提供该 API 时（Windows / macOS < 26 / 无桥接的鸿蒙）一律走原本的自绘折射管线。
+    /// belowContent 为可选的"内容下方层"（悬浮窗的指针光晕 / 粒子）：液态玻璃路径把它插在材质装饰层之上、
+    ///   内容（文本）层正下方，让光晕透出玻璃但不盖住文字；该控件由调用方长期持有，每次 Apply 重建网格时会重新插入。
     /// </summary>
-    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false, string? videoPath = null)
+    public static void Apply(Border card, int material, double intensity, double corner, uint tintArgb, string? imagePath, Control content, bool osBackdrop = false, Thickness contentPadding = default, Control? backdropLayer = null, bool backdropIsRefracted = false, bool osGlass = false, string? videoPath = null, Control? belowContent = null)
     {
         var cr = new CornerRadius(Math.Max(0, corner));
         var tint = FloatScheduleRenderer.FromArgb(tintArgb);
         card.CornerRadius = cr;
+        // 光晕层由宿主长期持有，而材质层每次 Apply 都会重建网格：先把它从上一轮的父容器里摘出来，
+        // 否则新网格 Add 会因"已有父级"被拒绝（或残留在旧网格里随旧网格一起被丢弃）。
+        DetachLayer(belowContent);
         // 非液态玻璃：确保窗口里没有残留的系统玻璃视图 / 系统材质
         // （macOS 26+ 切换材质时还原 contentView；鸿蒙切走时移除沉浸光感材质）
         if (material != 3)
@@ -152,8 +158,8 @@ public static class FloatScheduleMaterialApplier
                 card.Child = osGlass
                              && (FloatScheduleMacGlassHost.TryAttach(card, corner, tintArgb, intensity)
                                  || FloatScheduleHarmonyGlassHost.TryAttach(card, corner, tintArgb, intensity, IsDarkColor(tint)))
-                    ? inner   // 系统合成器绘制玻璃：卡片零自绘层（不留描边/高光，避免与官方材质叠加）
-                    : BuildLiquidGlass(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 3, intensity), backdropIsRefracted);
+                    ? WrapBelowContent(inner, belowContent)   // 系统合成器绘制玻璃：卡片零自绘层（仅把光晕垫在文本下方，避免与官方材质叠加）
+                    : BuildLiquidGlass(inner, cr, tint, intensity, PrepareBackdrop(backdropLayer, 3, intensity), backdropIsRefracted, belowContent);
                 break;
             case 4: // 古卷（竹简）
                 card.Background = BuildBambooBrush();
@@ -186,6 +192,25 @@ public static class FloatScheduleMaterialApplier
                 card.Child = inner;
                 break;
         }
+    }
+
+    /// <summary>把控件从当前父容器（网格 / 装饰器）里摘下来；未挂载时什么也不做。</summary>
+    static void DetachLayer(Control? layer)
+    {
+        if (layer == null) return;
+        if (layer.Parent is Panel panel) { panel.Children.Remove(layer); return; }
+        if (layer.Parent is Decorator decorator && ReferenceEquals(decorator.Child, layer)) { decorator.Child = null; return; }
+        if (layer.GetVisualParent() is Panel visualPanel) visualPanel.Children.Remove(layer);
+    }
+
+    /// <summary>系统官方玻璃路径：把内容下方层（光晕）与内容叠进同一网格，光晕在下、内容在上。</summary>
+    static Control WrapBelowContent(Control content, Control? belowContent)
+    {
+        if (belowContent == null) return content;
+        var grid = new Grid();
+        grid.Children.Add(belowContent);
+        grid.Children.Add(content);
+        return grid;
     }
 
     // 给调用方提供的背景透卡按材质设置模糊半径（三材质差异的核心之一）；半径为 0 时不加 Effect（省一次 Skia 模糊）。
@@ -414,7 +439,7 @@ public static class FloatScheduleMaterialApplier
     // 3 液态玻璃：Apple 取向"透镜折射而非模糊"——背景清晰 + 极低 tint + 强镜面 rim + 顶部高光 + 边缘透镜 + 暖冷色散。
     // refracted=true 表示 backdrop 已是"真实 SDF 折射 + 色散 + 镜面高光"烘焙好的位图（编辑器预览路径），
     //   此时不再叠近似的透镜环/色散描边，只保留 tint 与顶部镜面高光（真机无背景纹理可采样，仍走近似层）。
-    private static Control BuildLiquidGlass(Control content, CornerRadius cr, Color tint, double intensity, Control? backdrop, bool refracted = false)
+    private static Control BuildLiquidGlass(Control content, CornerRadius cr, Color tint, double intensity, Control? backdrop, bool refracted = false, Control? belowContent = null)
     {
         double it = Math.Clamp(intensity, 0, 1);
         var grid = new Grid();
@@ -471,6 +496,8 @@ public static class FloatScheduleMaterialApplier
         });   // ⑥ 顶部镜面高光（折射路径 α≈0.25 对齐 inset 0 1px 0 rgba(255,255,255,0.25)）
         if (!refracted) // 真折射路径已由折射核心烘焙对角高光，不再叠 sheen
             grid.Children.Add(new Border { CornerRadius = cr, IsHitTestVisible = false, Background = MakeSheenBrush(0.75 + 0.25 * it) });
+        // ⑦ 内容下方层（指针光晕 / 粒子）：在玻璃装饰层之上、文本层之下，光晕可见但不压字
+        if (belowContent != null) grid.Children.Add(belowContent);
         grid.Children.Add(content);                                              // ⑧ 内容置顶
         return grid;
     }

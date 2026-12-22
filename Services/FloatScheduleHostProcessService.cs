@@ -318,6 +318,25 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
     //  持久化标记保证同一版本只提示一次；发送失败也不重试（避免变成每次启动骚扰）。
 
     /// <summary>插件包内随包分发的子进程 exe 路径（不存在时返回 null，如不含该 exe 的 WPF 发行包）。</summary>
+    /// <summary>插件包内随包分发的子进程 exe 路径（不存在时返回 null，如不含该 exe 的 WPF 发行包）。
+    /// 供进程退出消散助手（无参 --dissolve-snapshot 模式）直接调用，不复制副本。</summary>
+    internal static string? GetPackagedExePathForHelper() => GetPackagedExePath();
+
+    /// <summary>
+    /// 【宿主进程即将退出】同步发送 Shutdown{Dissolve=true}（不等 Host.StopAsync——ClassIsland 的 App.Stop
+    /// 不等待 StopAsync 就 Shutdown，必须此刻立刻把指令写入管道；子进程收到后先播完粒子消散再退出）。
+    /// </summary>
+    public void SendExitShutdownNow()
+    {
+        _stopRequested = true;
+        try
+        {
+            WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown,
+                new FloatScheduleShutdownPayload { Dissolve = true }));
+        }
+        catch { }
+    }
+
     private static string? GetPackagedExePath()
     {
         try
@@ -448,7 +467,8 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
         {
             if (_settings.FloatingScheduleFollowHostLifetime)
             {
-                await StopChildUnderGateAsync(kill: true).ConfigureAwait(false);
+                // 宿主退出 → 子进程也即将退出：先让子进程把粒子消散播完再真正结束
+                await StopChildUnderGateAsync(kill: true, dissolveBeforeExit: true).ConfigureAwait(false);
             }
             else
             {
@@ -514,12 +534,13 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
         WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Settings, settings));
     }
 
-    public void SendVisible(bool visible)
+    public void SendVisible(bool visible, bool dissolveOnHide = false)
     {
         bool changed;
         lock (_stateLock) { changed = _cachedVisible != visible; _cachedVisible = visible; }
         if (changed)
-            WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible, new FloatScheduleVisiblePayload { Visible = visible }));
+            WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible,
+                new FloatScheduleVisiblePayload { Visible = visible, DissolveOnHide = !visible && dissolveOnHide }));
     }
 
     public void SendProgress(double classRatio, double breakRatio)
@@ -970,30 +991,47 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
     private Task<string> _packagedStampTask = Task.FromResult("");
 
     /// <summary>独立模式开关关闭：终止子进程并回到 Off（进程内渲染由 FloatingScheduleService 恢复）。</summary>
-    public void NotifyModeDisabled()
+    public void NotifyModeDisabled(int gracefulWaitMs = 1500)
     {
         lock (_stateLock) { _startTicks.Clear(); }
         SetStatus(ChildStatus.Off);
         _ = Task.Run(async () =>
         {
             await _lifecycleGate.WaitAsync().ConfigureAwait(false);
-            try { await StopChildUnderGateAsync(kill: true).ConfigureAwait(false); }
+            try { await StopChildUnderGateAsync(kill: true, graceMs: gracefulWaitMs).ConfigureAwait(false); }
             finally { _lifecycleGate.Release(); }
         });
     }
 
-    /// <summary>停止子进程（调用方必须已持有 _lifecycleGate）。</summary>
-    private async Task StopChildUnderGateAsync(bool kill)
+    /// <summary>等待当前子进程退出（最长 timeoutMs；用于「退出至内置悬浮窗」等子进程播完消散退出后再恢复进程内窗口）。</summary>
+    public async Task WaitChildExitAsync(int timeoutMs)
+    {
+        try
+        {
+            var p = _childProcess;
+            if (p == null) return;
+            try { if (p.HasExited) return; } catch { return; }
+            try { await p.WaitForExitAsync(new CancellationTokenSource(Math.Max(100, timeoutMs)).Token).ConfigureAwait(false); }
+            catch { }
+        }
+        catch { }
+    }
+
+    /// <summary>停止子进程（调用方必须已持有 _lifecycleGate）。dissolveBeforeExit=true 时要求子进程退出前先播完粒子消散（约 3s）。</summary>
+    private async Task StopChildUnderGateAsync(bool kill, bool dissolveBeforeExit = false, int? graceMs = null)
     {
         _stopRequested = kill;
         if (_pipeConnected)
         {
-            try { WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown, null)); } catch { }
-            // 给子进程 1.5s 优雅退出窗口
+            try { WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown,
+                new FloatScheduleShutdownPayload { Dissolve = dissolveBeforeExit })); } catch { }
+            // 给子进程 1.5s 优雅退出窗口；宿主进程退出要让子进程播完粒子消散（最长约 3.0s）→ 放宽到 4.2s；
+            //   「退出至内置悬浮窗」子进程自己在退出前播消散 → 由调用方传 graceMs（约 4.4s）
+            var wait = graceMs ?? (dissolveBeforeExit ? 4200 : 1500);
             var p = _childProcess;
             if (p != null && !p.HasExited)
             {
-                try { await p.WaitForExitAsync(new CancellationTokenSource(1500).Token); } catch { }
+                try { await p.WaitForExitAsync(new CancellationTokenSource(wait).Token); } catch { }
             }
         }
         ClosePipe();

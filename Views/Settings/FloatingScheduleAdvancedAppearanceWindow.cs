@@ -677,7 +677,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         p.Items.Add(RowToggle("果冻效果", _s.FloatingScheduleJellyEnabled, v => _s.FloatingScheduleJellyEnabled = v));
         // 光感效果：液态玻璃专属（光晕 / 粒子只在这条折射管线上有意义），选别的材质时整行隐藏
         glowRow = RowToggle("光感效果", _s.FloatingScheduleGlowEnabled, v => _s.FloatingScheduleGlowEnabled = v);
-        glowRow.Description = "液态玻璃专属：光标移入卡片时浮现一圈光晕，按住左键时增强并从光标附近飘出粒子。关闭后两者都不再出现。";
+        glowRow.Description = "液态玻璃专属：光标移入卡片时浮现一圈光晕，按住左键时增强并从光标附近飘出粒子；关闭悬浮窗时卡片会向左上碎裂成粒子飘散。关闭后以上效果都不再出现（关闭消散在 CPU 或 GPU 占用超过 75% 时自动跳过并直接关闭）。";
         p.Items.Add(glowRow);
         SyncGlowRow();
         p.Items.Add(RowSlider("圆角程度 (0~10px)", _s.FloatingScheduleCornerRadius, 0, 10, 0.5, v => _s.FloatingScheduleCornerRadius = v, out _));
@@ -786,6 +786,11 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         p.Items.Add(RowToggle("自定义字体颜色", _s.FloatingScheduleTextColorEnabled, v => _s.FloatingScheduleTextColorEnabled = v));
         p.Items.Add(RowColor("全局字体颜色", _s.FloatingScheduleTextColor, v => { _s.FloatingScheduleTextColorEnabled = true; _s.FloatingScheduleTextColor = v; }));
         p.Items.Add(RowToggle("按学科分色", _s.FloatingScheduleSubjectColorEnabled, v => _s.FloatingScheduleSubjectColorEnabled = v));
+        p.Items.Add(new TextBlock
+        {
+            Text = "液态玻璃材质下，未自定义颜色的文本会逐字按玻璃背后画面的深浅自动切换黑色/白色；「自定义字体颜色」选纯黑/纯白时同样参与自动反色，选其他颜色才保持自定义色；命中「按学科分色」的课程名与强调色标题保持原色。",
+            FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+        });
 #if NET10_0_OR_GREATER
         // FA3（ClassIsland 2.1.1.1+）：学科主题色直接复用宿主档案 Subject.ColorHex，插件自有色表体系取消，
         // 此处仅保留开关与跳转宿主「档案 → 学科」编辑页的入口。

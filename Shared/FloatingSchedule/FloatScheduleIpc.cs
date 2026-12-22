@@ -39,6 +39,16 @@ public static class FloatScheduleTrayCommand
     public const string Restart = "restart";
 }
 
+/// <summary>Shutdown 消息体。</summary>
+public sealed class FloatScheduleShutdownPayload
+{
+    /// <summary>
+    /// true 表示这是「进程即将退出」（宿主退出 / 跟随启停=开）：子进程在真正退出前先把悬浮窗粒子消散播完；
+    /// false / 旧包不发 = 普通停止（重启、切换模式等），立即退出。
+    /// </summary>
+    public bool Dissolve { get; set; }
+}
+
 /// <summary>Init 消息体。</summary>
 public sealed class FloatScheduleInitPayload
 {
@@ -57,6 +67,12 @@ public sealed class FloatScheduleProgressPayload
 public sealed class FloatScheduleVisiblePayload
 {
     public bool Visible { get; set; } = true;
+    /// <summary>
+    /// 仅 Visible=false 时有意义：true 表示这是「悬浮窗退出」（关闭悬浮时间表总开关），
+    /// 退场播放向左上粒子消散；false 表示普通隐藏（隐藏规则 / 托盘隐藏），仍走上滑移出。
+    /// 旧版插件不传该字段时默认 false（只上滑移出）。
+    /// </summary>
+    public bool DissolveOnHide { get; set; }
 }
 
 /// <summary>Ready 消息体。</summary>
@@ -114,8 +130,10 @@ public static class FloatScheduleIpc
     /// v3：新增 Size 消息（子进程回报卡片尺寸）与快照的 SizeWidth/SizeHeight（空窗期占位尺寸）。
     /// v4：新增 Command 消息（子进程托盘菜单改为完整菜单：打开设置/高级设置/层级/隐藏/复位/重启/退出至内置）。
     /// v5：新增 Log 消息（子进程诊断日志回传宿主；用于"防隐藏窗口"记录具体隐藏方式）。
+    /// v6：Visible 消息新增 DissolveOnHide（仅关闭总开关的退出才播粒子消散，普通隐藏上滑移出）；
+    ///     Shutdown 消息新增 Dissolve（宿主进程退出时，子进程退出前先播完粒子消散）。
     /// </summary>
-    public const int ProtocolVersion = 5;
+    public const int ProtocolVersion = 6;
 
     /// <summary>子进程单实例 Mutex 名（"单实例保护"开启时使用）。</summary>
     public const string SingleInstanceMutexName = @"Global\AdvancedTimeIsland.FloatSchedule.v2";

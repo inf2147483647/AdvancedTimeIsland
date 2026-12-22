@@ -173,6 +173,15 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private Border? _containerBorder;
     // 指针光晕 / 粒子（液态玻璃）：独立渲染层，挂在卡片外层 Panel 上（材质层只替换卡片 Child，不会带走它）
     private FloatSchedulePointerGlow? _glowAv;
+    // 关闭粒子消散（液态玻璃 + 光感开启）：性能采样中 / 覆盖窗播放中的状态与取消令牌
+    private FloatScheduleDissolveOverlay? _dissolveOverlayAv;
+    private bool _dissolvePendingAv;
+    private int _dissolveTokenAv;
+    // 【进程即将退出】宿主关闭时播放粒子消散并等待播完的信号（null=当前不是退出消散）
+    private TaskCompletionSource<bool>? _dissolveExitTcsAv;
+    // 【进程即将退出】宿主 AppStopping 只处理一次；订阅的处理器引用（StopAsync 可退订）
+    private bool _hostExitDissolveTriedAv;
+    private EventHandler? _appStoppingHandlerAv;
     // 高级外观：窗口透明级别最近一次应用的模式（-1=未应用；避免重复设置触发平台调用）
     private int _lastTransparencyModeAv = -1;
     // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口着色（重复调用会让系统重新合成 → 可见闪烁）
@@ -506,6 +515,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private bool IndependentRequested => _hostProcess?.ShouldUseIndependent() == true;
     private bool IndependentActive => IndependentRequested && _hostProcess!.IsChildConnected;
 
+    // 内置（进程内）悬浮窗的「手动隐藏」状态：由宿主托盘菜单 AdvancedTimeIsland → 隐藏/显示悬浮窗 切换，
+    // 独立于隐藏规则（与独立子进程的 _trayHidden 语义一致）：再次点显示即可恢复；切换独立进程/关闭总开关/复位窗口时清除。
+    private bool _builtInUserHiddenAv;
+
     // ===================== SDK API 兼容反射辅助方法 =====================
     private static TimeSpan ReflectGetStartTime(object item)
     {
@@ -792,6 +805,34 @@ public class FloatingScheduleService : IHostedService, IDisposable
     /// <summary>宿主启动流程是否已调用过 StartAsync（含兜底启动），供启动兜底判定是否仍需救援。</summary>
     public bool IsStarted => Volatile.Read(ref _startInvokedAv) == 1;
 
+    /// <summary>
+    /// 内置（进程内）悬浮窗当前是否处于运行状态：总开关开启，且未被独立进程模式接管
+    /// （独立进程模式启动失败自动回退到进程内渲染时同样视为内置悬浮窗状态）。
+    /// 供宿主托盘菜单「AdvancedTimeIsland」入口判断是否显示。
+    /// </summary>
+    public bool IsBuiltInFloatScheduleActive => _settings.EnableFloatingSchedule && !IndependentRequested;
+
+    /// <summary>内置悬浮窗是否被宿主托盘菜单手动隐藏（仅影响窗口可见性，不修改设置）。</summary>
+    public bool IsBuiltInUserHidden => _builtInUserHiddenAv;
+
+    /// <summary>
+    /// 设置内置悬浮窗的手动隐藏状态（宿主托盘菜单「隐藏悬浮窗 / 显示悬浮窗」）。
+    /// 与隐藏规则相互独立；隐藏/显示沿用悬浮窗原有的上滑移出 / 滑入淡入过渡。
+    /// </summary>
+    public void SetBuiltInUserHidden(bool hidden)
+    {
+        void Apply()
+        {
+            if (_builtInUserHiddenAv == hidden) return;
+            _builtInUserHiddenAv = hidden;
+            if (IndependentRequested || !_settings.EnableFloatingSchedule) return;
+            ApplyShouldHideAv();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess()) Apply();
+        else Dispatcher.UIThread.Post(Apply);
+    }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         if (System.Threading.Interlocked.Exchange(ref _startInvokedAv, 1) == 1) return Task.CompletedTask;
@@ -851,6 +892,15 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _settingsChangedHandler = OnSettingsPropertyChanged;
         _settings.PropertyChanged += _settingsChangedHandler;
 
+        // 【进程即将退出】订阅 ClassIsland 的 AppStopping：它在 App.Stop 中 Host.StopAsync 之前同步触发，
+        //   此刻窗口仍存活、UI 线程可用（App.Stop 之后立刻 Shutdown，等 Host.StopAsync 来不及播动画）
+        try
+        {
+            _appStoppingHandlerAv = OnHostAppStoppingAv;
+            ClassIsland.Core.AppBase.Current.AppStopping += _appStoppingHandlerAv;
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "订阅 AppStopping 失败（忽略）"); }
+
         // 监听主题变化（Issue 2 修复：使用命名 handler，StopAsync 中可取消订阅）
         _themeChangedHandler = (_, _) =>
         {
@@ -876,16 +926,26 @@ public class FloatingScheduleService : IHostedService, IDisposable
         }
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         try
         {
             _retryCts?.Cancel();
+            // 退出前先停掉轮询定时器，避免消散期间 50ms 重评隐藏规则把退出消散取消掉
+            try { _timer?.Stop(); } catch { }
+            try { _hoverFadeTimer?.Stop(); } catch { }
+            // 【进程即将退出】若悬浮窗此刻可见且满足消散条件，先把粒子消散播完再销毁窗口；不阻塞 UI 线程，动画照常推进
+            try { await PlayDissolveForProcessExitAsyncAv(); } catch { }
             Stop();
             // 允许宿主重启后再次启动（StartAsync/兜底启动的幂等闸门复位）
             System.Threading.Interlocked.Exchange(ref _startInvokedAv, 0);
             if (_settingsChangedHandler != null)
                 _settings.PropertyChanged -= _settingsChangedHandler;
+            if (_appStoppingHandlerAv != null)
+            {
+                try { ClassIsland.Core.AppBase.Current.AppStopping -= _appStoppingHandlerAv; } catch { }
+                _appStoppingHandlerAv = null;
+            }
             if (_themeChangedHandler != null && Avalonia.Application.Current != null)
                 Avalonia.Application.Current.ActualThemeVariantChanged -= _themeChangedHandler;
             _themeChangedHandler = null;
@@ -900,7 +960,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
         }
         catch { }
-        return Task.CompletedTask;
+        return;
     }
 
     public void Dispose()
@@ -1038,6 +1098,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _edgeAnimatingAv = false;
         // 【隐藏/显示过渡动画】停止计时器、复位窗口位置与内容状态（窗口即将销毁）
         CancelHideShowAv();
+        CancelDissolveHideAv(resumeSampling: false);
         StopRenderKeepAliveAv();   // 停止渲染帧保温（窗口即将销毁）
         try { _edgeEvalCtsAv?.Cancel(); } catch { }
         try { _backdropCornerRebuildCtsAv?.Cancel(); } catch { }
@@ -1068,6 +1129,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _windowBackdropCornerRadiusAv = -1;   // 窗口销毁 → 背板裁剪半径需在重建时重新应用
         _containerBorder = null;
         _glowAv = null;
+        _refsAv = null;
         _currentProgressIndicator = null;
         _currentProgressHost = null;
         _currentBreakProgressIndicator = null;
@@ -1690,7 +1752,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         //   这里在每次布局完成后按新尺寸重算隐藏位（未贴边时零开销早退，且尺寸未变时不重复处理）。
         //   双钩（LayoutUpdated + Resized）：前者覆盖"内容重排但窗口尺寸尚未变"的中间态，
         //   后者是"窗口客户区尺寸真的变了"的权威信号，任一先到都会按最终尺寸重算一次。
-        _window.LayoutUpdated += (_, _) => RefreshEdgeGeometryOnResizeAv();
+        _window.LayoutUpdated += (_, _) => { RefreshEdgeGeometryOnResizeAv(); RefreshAdaptiveTextsAv(); };
         _window.Resized += (_, _) => RefreshEdgeGeometryOnResizeAv();
         // 【macOS】窗口真正显示后 contentView 才就绪，补一次"窗口透明 + 圆角裁剪"（其它平台内部直接早退）。
         _window.Opened += (_, _) =>
@@ -1755,6 +1817,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _window.Hide();
                 StopRenderKeepAliveAv();
             }
+            else
+            {
+                CancelDissolveHideAv(resumeSampling: false);
+            }
         };
         _window.PositionChanged += (_, e) =>
         {
@@ -1796,10 +1862,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _containerBorder.PointerMoved += ContainerBorder_PointerMoved;
         _containerBorder.PointerCaptureLost += ContainerBorder_PointerCaptureLost;
 
-        // 卡片外套一层 Panel：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），
-        //   光晕层必须留在卡片之外才不会被一起换掉；它对布局零贡献（MeasureOverride 返回 0）。
-        _glowAv = new FloatSchedulePointerGlow { OpacitySource = _containerBorder };
-        _rootPanelAv = new Panel { Children = { _containerBorder, _glowAv } };
+        // 卡片外套一层 Panel：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），Panel 作为稳定的
+        //   窗口内容根（FPS 保温也指向它）。光晕层不在这里：它随材质网格插在文本层下方（见 Apply 的 belowContent）。
+        _glowAv = new FloatSchedulePointerGlow();
+        _rootPanelAv = new Panel { Children = { _containerBorder } };
         _window.Content = _rootPanelAv;
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
@@ -1833,6 +1899,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         // 【独立进程模式】开关开启即禁止显示进程内窗口（UpdateProgress 500ms Tick 会反复走到这里）
         if (IndependentRequested) return;
+        // 正在关闭粒子消散时又被要求显示：取消覆盖窗，恢复为正常可见
+        if (_dissolvePendingAv || _dissolveOverlayAv != null) CancelDissolveHideAv(resumeSampling: false);
         if (_window == null) EnsureWindow();
         if (_window == null) return;
         if (!_window.IsVisible)
@@ -1850,6 +1918,251 @@ public class FloatingScheduleService : IHostedService, IDisposable
         FloatScheduleVideoMaterial.SetPaused(_containerBorder, true);   // 视频材质：窗口不可见时暂停解码（省 CPU）
         try { _window?.Hide(); } catch { }
         StopRenderKeepAliveAv();   // 窗口隐藏：无需再保温（重新显示时由 ShowWindow 重新挂上）
+    }
+
+    // ===================== 关闭粒子消散（参考 Alan-CRL/Inkeys 画布清空消散） =====================
+    // 仅“液态玻璃 + 光感效果”开启时生效：先采样系统 CPU / GPU 占用率（后台线程约 100ms），
+    // 任一 > 75% 直接隐藏窗口不播动画；否则把当前卡片拍成快照，交给屏幕覆盖窗向左上碎裂成粒子飘散。
+    // 返回 true 表示已接管隐藏（消散播放中，或性能采样中）；返回 false 时调用方按原逻辑关闭窗口。
+    private bool TryStartDissolveHideAv()
+    {
+        if (ResolveMaterialAv() != 3 || !_settings.FloatingScheduleGlowEnabled) return false;
+        if (_window == null || !_window.IsVisible || _containerBorder == null || _rootPanelAv == null) return false;
+        // 拖动 / 贴边滑移 / 上滑过渡中不抢位置；贴边藏起时窗口不在原位，直接隐藏更稳
+        if (_dragActiveAv || _edgeAnimatingAv || _edgeHiddenAv || _hideAnimActiveAv) return false;
+        if (_dissolvePendingAv || _dissolveOverlayAv != null) return true;
+        _dissolvePendingAv = true;
+        int token = ++_dissolveTokenAv;
+        _glassSampleAllowedAv = false;   // 采样/消散期间不再抓屏折射（快照已经包含当前玻璃画面）
+        _ = StartDissolveHideSampleAsyncAv(token);
+        return true;
+    }
+
+    private async Task StartDissolveHideSampleAsyncAv(int token)
+    {
+        (bool ok, FloatSchedulePerformanceSample sample) result;
+        try
+        {
+            result = await Task.Run(() =>
+            {
+                bool ok = FloatScheduleLoadGuard.TrySampleNow(out var s);
+                return (ok, s);
+            }).ConfigureAwait(false);
+        }
+        catch
+        {
+            result = (false, new FloatSchedulePerformanceSample(0, 0));
+        }
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() => OnDissolveSampleAv(token, result.ok, result.sample));
+        }
+        catch { }
+    }
+
+    private void OnDissolveSampleAv(int token, bool sampled, FloatSchedulePerformanceSample sample)
+    {
+        if (token != _dissolveTokenAv || !_dissolvePendingAv) return;
+        _dissolvePendingAv = false;
+        if (_window == null || !_window.IsVisible || _containerBorder == null || _rootPanelAv == null)
+        {
+            CompleteDissolveExitAv();
+            return;
+        }
+        if (!sampled)
+        {
+            _logger.LogInformation("关闭悬浮窗粒子消散：性能门控尚未就绪，跳过动画直接关闭");
+            HideWindow();
+            CompleteDissolveExitAv();
+            return;
+        }
+        if (sample.IsOverloaded)
+        {
+            _logger.LogInformation(
+                "关闭悬浮窗粒子消散：CPU {Cpu:F0}% / GPU {Gpu:F0}%，任一超过 {Limit:F0}% 上限，跳过动画直接关闭",
+                sample.CpuPercent, sample.GpuPercent, FloatScheduleLoadGuard.MaxLoadPercent);
+            HideWindow();
+            CompleteDissolveExitAv();
+            return;
+        }
+        try
+        {
+            var overlay = FloatScheduleDissolveOverlay.TryStart(
+                _window,
+                _rootPanelAv,
+                () =>
+                {
+                    // 覆盖窗首帧已显示：此刻隐藏原悬浮窗，用户只看到快照在原地继续碎裂消散
+                    if (token == _dissolveTokenAv) HideWindow();
+                },
+                () =>
+                {
+                    if (token == _dissolveTokenAv)
+                    {
+                        _dissolveOverlayAv = null;
+                        CompleteDissolveExitAv();
+                    }
+                },
+                cornerRadiusDip: _settings.FloatingScheduleCornerRadius);
+            if (overlay == null)
+            {
+                _logger.LogInformation("关闭悬浮窗粒子消散：无法创建消散覆盖窗，回退为直接关闭");
+                HideWindow();
+                CompleteDissolveExitAv();
+                return;
+            }
+            _dissolveOverlayAv = overlay;
+            _logger.LogInformation(
+                _dissolveExitTcsAv != null
+                    ? "进程即将退出：播放向左上粒子消散动画（CPU {Cpu:F0}% / GPU {Gpu:F0}%）"
+                    : "关闭悬浮窗：播放向左上粒子消散动画（CPU {Cpu:F0}% / GPU {Gpu:F0}%）",
+                sample.CpuPercent, sample.GpuPercent);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "关闭悬浮窗粒子消散启动失败，回退为直接关闭");
+            HideWindow();
+            CompleteDissolveExitAv();
+        }
+    }
+
+    /// <summary>取消正在进行的关闭消散（重新显示 / 销毁窗口 / 退出时）。返回是否确实有消散被取消。</summary>
+    private bool CancelDissolveHideAv(bool resumeSampling)
+    {
+        bool had = _dissolvePendingAv || _dissolveOverlayAv != null;
+        _dissolvePendingAv = false;
+        _dissolveTokenAv++;
+        var overlay = _dissolveOverlayAv;
+        _dissolveOverlayAv = null;
+        if (overlay != null)
+        {
+            try { overlay.Cancel(); } catch { }
+        }
+        if (had && resumeSampling && _window?.IsVisible == true)
+        {
+            try { ResumeGlassSamplingAv(); } catch { }
+        }
+        CompleteDissolveExitAv();
+        return had;
+    }
+
+    /// <summary>
+    /// 【进程即将退出】宿主进程关闭（StopAsync）时，若悬浮窗可见（或刚被隐藏 / 正在上滑隐藏）且「液态玻璃 + 光感」开启，
+    /// 把卡片恢复到原位并播一遍向左上粒子消散，等消散播完（最长约 3.0s，超时 3.4s）再让调用方真正销毁窗口。
+    /// 独立进程模式下窗口在子进程里，由子进程在收到带 Dissolve 标记的 Shutdown 时自己播放。
+    /// </summary>
+    private async Task PlayDissolveForProcessExitAsyncAv()
+    {
+        if (IndependentRequested) return;
+        if (_hostExitDissolveTriedAv) return;   // AppStopping 已经处理（独立助手进程接力 / 独立进程已通知子进程）
+        if (_window == null) return;
+        if (ResolveMaterialAv() != 3 || !_settings.FloatingScheduleGlowEnabled) return;
+        if (_dragActiveAv || _edgeAnimatingAv) return;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool started = false;
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                try
+                {
+                    if (IndependentRequested || _window == null) return;
+                    // 正在上滑隐藏 / 贴边藏起 / 已隐藏：恢复到原位可见后再播，避免退出时窗口早已看不见
+                    if (_hideAnimActiveAv) { try { CancelHideShowAv(); } catch { } }
+                    if (_edgeHiddenAv)
+                    {
+                        try { _window.Position = _edgeDockedPosAv; } catch { }
+                        _edgeHiddenAv = false;
+                    }
+                    if (!_window.IsVisible)
+                    {
+                        try { _window.Show(); } catch { }
+                        try { if (_containerBorder != null) _containerBorder.Opacity = 1; } catch { }
+                        try { _window.Position = new PixelPoint(_settings.FloatingSchedulePositionX, _settings.FloatingSchedulePositionY); } catch { }
+                    }
+                    _dissolveExitTcsAv = tcs;
+                    started = TryStartDissolveHideAv();
+                    if (!started) _dissolveExitTcsAv = null;
+                }
+                catch
+                {
+                    if (ReferenceEquals(_dissolveExitTcsAv, tcs)) _dissolveExitTcsAv = null;
+                    started = false;
+                }
+            });
+        }
+        catch { }
+        if (!started) { tcs.TrySetResult(false); return; }
+        await Task.WhenAny(tcs.Task, Task.Delay(3400));
+    }
+
+    /// <summary>【进程即将退出】结束等待：退出消散已播完 / 被跳过 / 被取消。</summary>
+    private void CompleteDissolveExitAv()
+    {
+        var t = _dissolveExitTcsAv;
+        _dissolveExitTcsAv = null;
+        t?.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// 【进程即将退出】ClassIsland 的 App.Stop 在 Host.StopAsync 之前同步触发 AppStopping，随后立刻 Shutdown 关闭全部窗口，
+    /// 不会等待异步消散播完。因此在这里同步接力：
+    ///  - 进程内模式：把当前卡片快照（像素 + 屏幕位置 + 圆角）写入临时目录，拉起独立助手进程（打包的子进程 exe 的
+    ///    --dissolve-snapshot 模式）在原位播完向左上粒子消散后自行退出；宿主可以立即关闭，无卡顿。
+    ///  - 独立进程模式：立刻向子进程同步写 Shutdown{Dissolve=true}，子进程收到后（或看门狗发现宿主消失时）先播完消散再退出。
+    /// </summary>
+    private void OnHostAppStoppingAv(object? sender, EventArgs e)
+    {
+        if (_hostExitDissolveTriedAv) return;
+        _hostExitDissolveTriedAv = true;
+        try
+        {
+            if (IndependentRequested)
+            {
+                try { _hostProcess?.SendExitShutdownNow(); } catch { }
+                return;
+            }
+            SpawnExitDissolveHelperAv();
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "进程退出消散处理异常（忽略）"); }
+    }
+
+    private void SpawnExitDissolveHelperAv()
+    {
+        if (!_settings.EnableFloatingSchedule || _window == null || !_window.IsVisible) return;
+        if (ResolveMaterialAv() != 3 || !_settings.FloatingScheduleGlowEnabled) return;
+        if (_hideAnimActiveAv || _dragActiveAv || _edgeAnimatingAv) return;
+        if (_rootPanelAv == null || _containerBorder == null) return;
+        var exe = FloatScheduleHostProcessService.GetPackagedExePathForHelper();
+        if (string.IsNullOrEmpty(exe)) return;
+        string dir = Path.Combine(Path.GetTempPath(), "AdvancedTimeIsland", "exit_dissolve", Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            if (!FloatScheduleDissolveOverlay.TryExportSnapshot(_window, _rootPanelAv, _settings.FloatingScheduleCornerRadius, dir))
+            {
+                try { Directory.Delete(dir, true); } catch { }
+                return;
+            }
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetTempPath(),
+            };
+            psi.ArgumentList.Add("--host-dir");
+            psi.ArgumentList.Add(AppContext.BaseDirectory.TrimEnd('\\', '/'));
+            psi.ArgumentList.Add("--dissolve-snapshot");
+            psi.ArgumentList.Add(dir);
+            System.Diagnostics.Process.Start(psi);
+            _logger.LogInformation("进程即将退出：启动独立助手进程在原位播放向左上粒子消散动画");
+        }
+        catch (Exception ex)
+        {
+            try { Directory.Delete(dir, true); } catch { }
+            _logger.LogDebug(ex, "启动退出消散助手失败（忽略）");
+        }
     }
 
     /// <summary>放行液态玻璃背景采样，并在窗口已可见时立刻补采一帧
@@ -2827,6 +3140,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     }
                     Dispatcher.UIThread.Post(() =>
                     {
+                        CancelDissolveHideAv(resumeSampling: false);
                         EnsureWindow();
                         ShowWindow();
                         ResumeGlassSamplingAv();
@@ -2850,15 +3164,19 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 }
                 else
                 {
-                    // 【独立进程模式】定时器即将停转，先显式通知子进程隐藏（未连接时缓存期望可见性，Init 后生效）
-                    if (IndependentRequested) _hostProcess?.SendVisible(false);
+                    // 【独立进程模式】定时器即将停转，先显式通知子进程隐藏（未连接时缓存期望可见性，Init 后生效）；
+                    //   这是「悬浮窗退出」（关闭总开关）→ 标记 DissolveOnHide=true，子进程播粒子消散（隐藏规则/托盘隐藏不算退出，仍上滑移出）
+                    if (IndependentRequested) _hostProcess?.SendVisible(false, dissolveOnHide: true);
                     Dispatcher.UIThread.Post(() =>
                     {
+                        // 【手动隐藏】关闭总开关同时清掉托盘手动隐藏状态，避免下次打开总开关后悬浮窗仍被隐藏
+                        _builtInUserHiddenAv = false;
                         // 【h4】开关关闭先 Detach Topmost 刷新（解 Win32 子类 / 停 Timer / - = ForegroundWindowChanged）
                         DetachTopmostRefreshAv();
                         // 【修复：调试时间不立刻刷新 - 防内存泄漏】开关关闭时先 Detach 宿主 Settings 订阅（SettingsService 是宿主 singleton）
                         DetachHostSettingsSubscriptionAv();
-                        HideWindow();
+                        // 【光感开启】关闭悬浮窗时播放向左上粒子消散；未接管（无光感/负载>75%/正在过渡）则原样直接隐藏
+                        if (!TryStartDissolveHideAv()) HideWindow();
                         StartOrStopTimer();
                         // 【随机窗口名】悬浮窗关闭时停止 1s 随机标题定时器（避免无意义的标题写入）
                         try { _randomTitleTimerAv?.Stop(); } catch { }
@@ -3013,8 +3331,23 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     else
                     {
                         // 关闭：停止子进程（shutdown + 兜底 Kill），恢复进程内渲染
-                        try { _hostProcess?.NotifyModeDisabled(); } catch { }
-                        RestoreInProcessWindowAv();
+                        bool viaExitToBuiltIn = _pendingExitToBuiltInAv;
+                        _pendingExitToBuiltInAv = false;
+                        // 【退出至内置悬浮窗】子进程已开始播退场粒子消散（约 3s）→ 宽限 4.4s 等它播完自行退出
+                        try { _hostProcess?.NotifyModeDisabled(gracefulWaitMs: viaExitToBuiltIn ? 4400 : 1500); } catch { }
+                        if (viaExitToBuiltIn && _hostProcess != null)
+                        {
+                            var hp = _hostProcess;
+                            _ = Task.Run(async () =>
+                            {
+                                try { await hp.WaitChildExitAsync(4400).ConfigureAwait(false); } catch { }
+                                Dispatcher.UIThread.Post(RestoreInProcessWindowAv);
+                            });
+                        }
+                        else
+                        {
+                            RestoreInProcessWindowAv();
+                        }
                     }
                 });
                 break;
@@ -3044,6 +3377,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     /// <summary>启动阶段 StartInternal 已刷新过一次模型：子进程连上后跳过重复的全量刷新。</summary>
     private bool _skipNextIndependentConnectedRefreshAv;
+    /// <summary>【退出至内置悬浮窗】本次关闭独立进程模式来自子进程托盘「退出至内置悬浮窗」：子进程会先播退场粒子消散再退出，
+    /// 恢复进程内窗口需等它退出后再进行，避免两个悬浮窗同时可见。</summary>
+    private bool _pendingExitToBuiltInAv;
 
     /// <summary>子进程已连接：推送最新设置/模型/可见性完成接管（进程内窗口在模式开启瞬间即已关闭，无需再隐藏）。</summary>
     private void OnIndependentChildConnectedAv()
@@ -3092,8 +3428,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     {
         try
         {
+            _builtInUserHiddenAv = false;   // 关闭进程内窗口：清掉托盘手动隐藏状态（重新回到内置模式时应可见）
             DetachTopmostRefreshAv();
             try { _randomTitleTimerAv?.Stop(); } catch { }
+            CancelDissolveHideAv(resumeSampling: false);
             HideWindow();
             FloatScheduleVideoMaterial.Detach(_containerBorder);   // 视频材质：窗口销毁前停止解码
             if (_window != null)
@@ -3117,6 +3455,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _containerBorder = null;
         _glowAv = null;
             _rootContent = null;
+            _refsAv = null;
             _lastAppliedClickThrough = false;
             _avWindowStylesCallbackAv = null;
             _avStylesHookedHwndAv = IntPtr.Zero;
@@ -3137,6 +3476,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try
         {
             if (IndependentRequested) return;
+            _builtInUserHiddenAv = false;   // 恢复内置悬浮窗：清掉托盘手动隐藏状态（独立悬浮窗的托盘隐藏不延续到内置窗口）
             if (!_settings.EnableFloatingSchedule)
             {
                 // 主开关关闭：只需停定时器与隐藏（保持原 EnableFloatingSchedule=false 分支语义）
@@ -3172,6 +3512,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             try
             {
+                // 【退出至内置悬浮窗】子进程退出前会先播退场粒子消散 → 标记后恢复进程内窗口要等子进程退出（见 OnSettingsPropertyChanged 分支）
+                if (_settings.FloatingScheduleIndependentProcess) _pendingExitToBuiltInAv = true;
                 // 仅关独立进程模式：其回退逻辑（RestoreInProcessWindowAv）会因主开关仍为开
                 // 而立刻创建并显示进程内悬浮窗，用户可见结果 = "独立程序退出，悬浮窗回退到插件版"。
                 if (_settings.FloatingScheduleIndependentProcess) _settings.FloatingScheduleIndependentProcess = false;
@@ -4466,7 +4808,16 @@ public class FloatingScheduleService : IHostedService, IDisposable
         }
         if (_window == null || !_settings.EnableFloatingSchedule) return;
         if (_dragActiveAv || _edgeAnimatingAv) return;      // 拖动/贴边滑移中不打断
-        bool wantHide = EvaluateShouldHideAv();
+        bool wantHide = _builtInUserHiddenAv || EvaluateShouldHideAv();   // 托盘手动隐藏与隐藏规则取并集
+        // 【关闭粒子消散进行中/性能采样中】隐藏目标保持 → 由消散流程接管（结束后才隐藏窗口）；
+        //   若此时又要显示：取消消散覆盖窗；原窗口还没隐藏就原地恢复，已隐藏则继续走下面的入场动画。
+        if (_dissolvePendingAv || _dissolveOverlayAv != null)
+        {
+            if (wantHide) return;
+            bool sourceStillVisible = _window.IsVisible;
+            CancelDissolveHideAv(resumeSampling: sourceStillVisible);
+            if (sourceStillVisible) return;
+        }
         // 【自愈】窗口已可见且不在过渡中，却仍关着液态玻璃采样闸门（异常路径漏了开闸）→ 重新放行，
         //   否则背景会永久冻结在恢复显示那一刻的画面上。
         if (!wantHide && !_hideAnimActiveAv && _window.IsVisible && !_glassSampleAllowedAv) ResumeGlassSamplingAv();
@@ -4481,7 +4832,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (wantHide == currentlyHidden) return;
         if (wantHide)
         {
-            // 【退场】播与 ClassIsland 对齐的过渡动画（内容位移 + 淡化），动画结束后才真正 Hide()
+            // 【隐藏规则】隐藏一律播原上滑淡出（与 ClassIsland 对齐的过渡动画：内容位移 + 淡化）
+            //   粒子消散只在「悬浮窗退出」（关闭总开关）时触发，见 OnSettingsPropertyChanged 的 EnableFloatingSchedule=false 分支
             if (!StartHideShowAv(true))
             {
                 // 取不到内容/几何时的回退：先恢复到贴边前位置再隐藏，避免恢复时闪现
@@ -5157,6 +5509,13 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ? FloatScheduleRenderer.FromArgb(_settings.FloatingScheduleAccentColor)
             : GetAccentColor();
         var accentBrush = new SolidColorBrush(accentColor);
+        // 液态玻璃「逐字自动反色」：有效材质=液态玻璃 且 未自定义文本颜色时启用：
+        //   · 关闭「自定义字体颜色」= 未自定义；
+        //   · 开启但颜色是纯白 0xFFFFFFFF / 纯黑 0xFF000000（自动反色本身的两种取值）→ 仍按未自定义处理
+        //     （历史配置里该开关常被取色操作顺手置真、颜色仍是默认纯白，不能因此把逐字反色整段关掉）；
+        //   · 选了其它自定义颜色 → 保持该颜色，不参与反色。
+        // 按学科分色命中的课程名在渲染器里按 SubjectColorArgb!=0 单独排除（保持学科强调色）。
+        bool autoContrastTextAv = ResolveMaterialAv() == 3 && (!_settings.FloatingScheduleTextColorEnabled || _settings.FloatingScheduleTextColor == 0xFFFFFFFF || _settings.FloatingScheduleTextColor == 0xFF000000);
         // 主题四档：强制浅/深用固定配色组；跟随 CI/系统用宿主实时主题（跟随系统由 OnSystemThemeChanged 重解析）
         bool forceLight = _settings.FloatingScheduleThemeMode == FloatingScheduleThemeMode.Light;
         bool forceDark = _settings.FloatingScheduleThemeMode == FloatingScheduleThemeMode.Dark;
@@ -5470,6 +5829,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     SeparatorArgb = ArgbOfAv(GetBreakSeparatorBrushAv()),
                     ShowTomorrow = showTomorrow,
                     PlaceholderText = placeholderText,
+                    AutoContrastText = autoContrastTextAv,
                 };
                 PublishModelAv(emptyModel);
                 StartOrStopTimer();
@@ -5528,6 +5888,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 FontWeightCustom = _settings.FloatingScheduleFontWeightEnabled ? _settings.FloatingScheduleTextFontWeight : 0,
                 SeparatorThickness = _settings.FloatingScheduleSeparatorThickness,
                 ShowFps = _settings.FloatingScheduleShowFps,
+                AutoContrastText = autoContrastTextAv,
             };
             foreach (var rowAv in _currentClassRows)
             {
@@ -5734,7 +6095,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 backdropLayer: GlassBackdropLayerAv(), backdropIsRefracted: _glassAv.HasContent && matAv == 3,
                 // 系统官方玻璃材质：macOS 26+ → Apple Liquid Glass；鸿蒙 API 26+ → 沉浸光感（GDI 抓屏折射仅 Windows 可用）
                 osGlass: FloatScheduleMacGlassHost.IsSupported || FloatScheduleHarmonyGlassHost.IsSupported,
-                videoPath: _settings.FloatingScheduleCustomVideoPath);
+                videoPath: _settings.FloatingScheduleCustomVideoPath,
+                belowContent: _glowAv);   // 光晕 / 粒子插在材质装饰层之上、文本层之下
             // 材质切换 → 窗口透明级别联动（云母需 Mica、亚克力需 AcrylicBlur）
             ApplyWindowTransparencyAv();
             // 装饰边框（液态玻璃/古卷下强制关）
@@ -5749,8 +6111,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _glowAv.CornerRadius = _settings.FloatingScheduleCornerRadius;
                 _glowAv.TintArgb = ResolveGlowTintArgbAv();
                 _glowAv.Enabled = matAv == 3 && _settings.FloatingScheduleGlowEnabled;
+                if (_glowAv.Enabled) FloatScheduleLoadGuard.Warmup();   // 预热 CPU/GPU 门控计数器，关闭时可立即采样
             }
             _rootContent = root;
+            _refsAv = refs;
             _currentFpsTextAv = refs.FpsText;
             try { UpdateFpsMeterStateAv(); } catch { }
             _currentProgressHost = refs.ClassProgressHost;
@@ -5765,10 +6129,22 @@ public class FloatingScheduleService : IHostedService, IDisposable
             _breakSeparatorLinesAv.AddRange(refs.SeparatorLines);
             if (_breakSeparatorLinesAv.Count > 0) EnsureBreakSeparatorThemeSubAv();
             else UnsubscribeBreakSeparatorThemeAv();
+            // 逐字自动反色：布局完成（Render 优先级）之后按最新玻璃背景色格刷一次初始黑/白字
+            if (refs.AdaptiveTexts.Count > 0)
+                Dispatcher.UIThread.Post(RefreshAdaptiveTextsAv, DispatcherPriority.Background);
             PingRenderKeepAliveAv();   // 内容已重建/更新：唤醒渲染保温
         }
         // 进程内渲染同时把模型写入 HostProcessService 缓存：独立模式刚开启（子进程未连接）时 Init 也能拿到最新数据
         _hostProcess?.CacheModel(model);
+    }
+
+    /// <summary>按液态玻璃当前背景色格刷新逐字自动黑/白反色（背景提交 / 布局完成后调用；非液态玻璃或无数据时回退原色）。</summary>
+    private void RefreshAdaptiveTextsAv()
+    {
+        var refs = _refsAv;
+        if (refs == null || refs.AdaptiveTexts.Count == 0 || _containerBorder == null) return;
+        try { FloatScheduleAdaptiveText.ApplyAll(refs.AdaptiveTexts, _glassAv, _containerBorder); }
+        catch { /* 视觉增强失败不影响主流程 */ }
     }
 
     /// <summary>
@@ -5882,6 +6258,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     volatile bool _glassSampleAllowedAv = true;
     FloatScheduleHighResTicker? _glassTickerAv;
     FloatScheduleRenderModel? _lastModelAv;
+    FloatScheduleProgressRefs? _refsAv;   // 进程内当次构建的引用（逐字自动反色用；窗口销毁时清空）
 
     void StartGlassTimerAv()
     {
@@ -6206,6 +6583,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _glassAv.ClearNeedsApply();
                 PublishModelAv(_lastModelAv);
             }
+            // 新背景帧已提交：逐字自动反色文字立即按新画面深浅刷新黑/白
+            RefreshAdaptiveTextsAv();
         }
         catch (Exception ex) { _logger.LogDebug(ex, "液态玻璃背景提交异常（已忽略）"); }
     }
@@ -6609,6 +6988,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _settings.FloatingSchedulePositionResetStamp++;
 
         // 2) 进程内窗口（非独立模式）：UI 线程直接移动，并退出贴边停靠状态
+        // 【托盘隐藏后复位】与独立子进程一致：复位窗口同时解除托盘手动隐藏，否则位置复位了窗口仍不可见。
+        _builtInUserHiddenAv = false;
         var window = _window;
         if (!IndependentRequested && window != null)
         {
@@ -6626,6 +7007,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                     }
                     window.Position = DefaultWindowPositionAv;
                     PingRenderKeepAliveAv();   // 位置被重置：位置在变
+                    // 解除托盘手动隐藏后按隐藏规则重新评估可见性（此前被隐藏的窗口在此恢复显示）
+                    if (_settings.EnableFloatingSchedule) ApplyShouldHideAv();
                 }
                 catch (Exception ex) { _logger.LogDebug(ex, "复位窗口位置（进程内）异常（忽略）"); }
             });

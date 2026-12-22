@@ -92,6 +92,13 @@ public sealed class FloatScheduleRenderModel
     public double SeparatorThickness { get; set; } = 3.0;
     /// <summary>是否显示 FPS 角标（左=渲染 FPS，右=无等待 FPS）。</summary>
     public bool ShowFps { get; set; } = false;
+    /// <summary>
+    /// 液态玻璃「逐字自动反色」：未自定义文本颜色时，逐字按玻璃背后画面的深浅自动切换黑/白字。
+    /// 宿主在 有效材质=液态玻璃 且 未自定义文本颜色时置 true（「自定义字体颜色」关闭，或开启但选的是纯黑/纯白——二者本就是自动反色的取值）；
+    /// 选其它自定义颜色、命中学科分色的课程名（SubjectColorArgb != 0）与强调色标题保持原色、不参与反色。
+    /// 非液态玻璃由宿主置 false（渲染器不拆逐字 Run，走原文字色）。
+    /// </summary>
+    public bool AutoContrastText { get; set; } = false;
 }
 
 /// <summary>单节课程行（终态显示字符串，教师名解析已在插件侧完成）。</summary>
