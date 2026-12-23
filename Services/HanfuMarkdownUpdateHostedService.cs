@@ -48,8 +48,8 @@ public sealed class HanfuMarkdownUpdateHostedService : IHostedService
             }
 
             var settingsServiceType =
-                FloatingScheduleService.FindHostServiceType("ClassIsland.Services.SettingsService")
-                ?? FloatingScheduleService.FindHostServiceType("ClassIsland.Core.Services.SettingsService");
+                FindHostServiceType("ClassIsland.Services.SettingsService")
+                ?? FindHostServiceType("ClassIsland.Core.Services.SettingsService");
             if (settingsServiceType == null)
             {
                 return false;
@@ -78,5 +78,40 @@ public sealed class HanfuMarkdownUpdateHostedService : IHostedService
         {
             return false;
         }
+    }
+
+    /// <summary>在已加载程序集中按类型全名查找宿主类型（优先 ClassIsland* 程序集）。</summary>
+    private static Type? FindHostServiceType(string typeName)
+    {
+        try
+        {
+            var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            foreach (var asm in assemblies)
+            {
+                if (asm.GetName().Name == "ClassIsland" ||
+                    asm.GetName().Name?.StartsWith("ClassIsland", StringComparison.Ordinal) == true)
+                {
+                    var t = asm.GetType(typeName);
+                    if (t != null)
+                    {
+                        return t;
+                    }
+                }
+            }
+
+            foreach (var asm in assemblies)
+            {
+                var t = asm.GetType(typeName);
+                if (t != null)
+                {
+                    return t;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
     }
 }
