@@ -606,10 +606,12 @@ public class Plugin : PluginBase
 
         // 汉服 Markdown 内容热更新：后台从 GitHub 最新 release 检查并下载，
         // 解压到插件目录的 Markdown 文件夹，不阻塞插件启动与 UI。
-        // 【管理启用的功能】关闭「汉服指南」后不再下载（连页面都不注册，无需再拉取文档）。
-        if (Settings.EnableHanfuGuide)
+        // 【三开关】只有「实验性功能」、「管理启用的功能 → 汉服指南」与宿主的「调试选项」
+        // （SettingsService.Settings.IsDebugOptionsEnabled）三者同时开启时才启动；
+        // 宿主设置加载晚于插件 Initialize，因此交给 IHostedService 在 Host.StartAsync 阶段判定。
+        if (Settings.EnableExperimentalFeatures && Settings.EnableHanfuGuide)
         {
-            Helpers.HanfuMarkdownUpdater.Start();
+            services.AddHostedService<Services.HanfuMarkdownUpdateHostedService>();
         }
 
         services.AddSingleton(Settings);
