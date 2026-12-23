@@ -27,6 +27,8 @@
 
 踩坑记录和疑难杂症写进“.\大肥鱼的小本本.md”文件中
 
+**发布红线：在即将发布 release 之前不要改动 manifest.yml 的版本号。**
+
 最后调用AdvisorTool进行vibe review，没有此工具则跳过
 更改的内容需写入CHANGELOG.md文件中,力求简洁直观，若没有说明不要更新版本号
 然后执行Build-Package.ps1打包插件（构建命令已包含，全部success代表构建成功）

@@ -3,15 +3,20 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace AdvancedTimeIsland.Helpers;
 
 /// <summary>
 /// 汉服 Markdown 内容热更新。
-/// 插件每次启动时在后台线程从 GitHub 最新 release 下载 AdvancedTimeIslandHanfu.zip，
-/// 校验后解压到插件目录下的 Markdown 文件夹并逐个文件覆盖，用远端权威内容覆盖本地
-/// 可能被篡改的文件（防篡改）。
+/// 仅在启用「实验性功能」且「管理启用的功能 → 汉服指南」开启时才会被启动，
+/// 启动前还会由宿主检查「调试选项」（IsDebugOptionsEnabled），三者同时开启才运行。
+/// 启动时先获取云端校验清单 AdvancedTimeIslandHanfu.sha256（包含 zip 的 SHA-256 与每个 Markdown 文件的 SHA-256）：
+///   - 本地 Markdown 目录与云端清单逐文件哈希一致 → 直接跳过，不下载资源包；
+///   - 不一致 → 按 GitHub 直链 → 各高速镜像顺序下载 zip，先校验 zip 的 SHA-256 与清单一致，
+///     再解压并用清单逐文件校验，全部通过后才原子覆盖本地文件，避免未校验或损坏的内容落盘。
 /// 下载地址使用 releases/latest/download/&lt;asset&gt; 形式，位于 github.com 域，
 /// 因此可以整体套用高速镜像前缀，不依赖 api.github.com。
 /// 下载回退链：GitHub 直链 → 高速镜像1 → 高速镜像2 → … ；全部失败则保留本地缓存。
@@ -27,6 +32,10 @@ public static class HanfuMarkdownUpdater
     private const string LatestReleaseDownloadUrl =
         "https://github.com/inf2147483647/AdvancedTimeIslandHanfu/releases/latest/download/AdvancedTimeIslandHanfu.zip";
 
+    /// <summary>与 zip 同 release 发布的云端校验清单（内容哈希 + zip 哈希）。</summary>
+    private const string LatestManifestDownloadUrl =
+        "https://github.com/inf2147483647/AdvancedTimeIslandHanfu/releases/latest/download/AdvancedTimeIslandHanfu.sha256";
+
     private const string ZipAssetName = "AdvancedTimeIslandHanfu.zip";
     private const string MarkdownFolderName = "Markdown";
     private const string StagingFolderName = "Markdown.update.tmp";
@@ -35,7 +44,7 @@ public static class HanfuMarkdownUpdater
     /// GitHub release 高速下载源回退链：先尝试 GitHub 直链，再依次尝试镜像前缀。
     /// 顺序：GitHub → gh-proxy.com → gh-proxy.at9.net → ghproxy.net → ghfast.top。
     /// 镜像均为「前缀 + 完整 GitHub URL」的透传代理；节点可用性会变化，
-    /// 因此任一来源只要下载失败或内容不是合法 zip 就立即切换，全部失败才回退本地缓存。
+    /// 因此任一来源只要下载失败、内容不是合法 zip 或哈希不匹配就立即切换，全部失败才回退本地缓存。
     /// </summary>
     private static readonly string[] DownloadMirrorPrefixes =
     {
@@ -48,6 +57,17 @@ public static class HanfuMarkdownUpdater
     private static readonly HttpClient HttpClient = CreateHttpClient();
     private static readonly object UpdateLock = new();
     private static bool _isUpdating;
+
+    /// <summary>云端校验清单解析结果。</summary>
+    private sealed class CloudManifest
+    {
+        /// <summary>资源 zip 的 SHA-256（可能为空，为空时仍会做逐文件内容校验）。</summary>
+        public string? ZipSha256 { get; init; }
+
+        /// <summary>相对路径（'/' 分隔）→ 文件 SHA-256（小写十六进制）。</summary>
+        public Dictionary<string, string> FileHashes { get; init; } =
+            new(StringComparer.OrdinalIgnoreCase);
+    }
 
     /// <summary>在后台线程启动一次更新检查，立即返回，不阻塞插件加载。</summary>
     public static void Start()
@@ -86,21 +106,32 @@ public static class HanfuMarkdownUpdater
             _isUpdating = true;
         }
 
+        string? stagingRoot = null;
         try
         {
             var pluginRoot = ResolvePluginRoot();
             var finalDir = Path.Combine(pluginRoot, MarkdownFolderName);
 
-            // 无论本地版本是否最新，每次启动都强制重新下载-解压-覆盖，
-            // 用远端权威内容覆盖本地可能被篡改过的文件。
+            // 先获取云端校验清单：拿不到清单就不做未经校验的下载，保留本地缓存。
+            var manifest = await TryFetchCloudManifestAsync();
+            if (manifest == null)
+            {
+                return;
+            }
 
-            var stagingRoot = Path.Combine(pluginRoot, StagingFolderName);
+            // 本地 Markdown 目录与云端清单哈希完全一致 → 无需下载资源包。
+            if (LocalContentMatches(finalDir, manifest.FileHashes))
+            {
+                return;
+            }
+
+            stagingRoot = Path.Combine(pluginRoot, StagingFolderName);
             TryDelete(stagingRoot);
             var extractDir = Path.Combine(stagingRoot, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(extractDir);
 
             var zipPath = Path.Combine(stagingRoot, ZipAssetName);
-            var usedSource = await DownloadWithMirrorsAsync(LatestReleaseDownloadUrl, zipPath);
+            var usedSource = await DownloadWithMirrorsAsync(LatestReleaseDownloadUrl, zipPath, manifest.ZipSha256);
             if (!IsValidZip(zipPath))
             {
                 throw new InvalidDataException($"来源 {usedSource} 下载的文件不是有效的 zip 压缩包。");
@@ -114,8 +145,13 @@ public static class HanfuMarkdownUpdater
                 throw new InvalidDataException("压缩包中未找到任何 Markdown 内容文件。");
             }
 
+            // 解压后的每个文件都必须与云端清单哈希一致，避免镜像返回被篡改的压缩包。
+            if (!LocalContentMatches(contentDir, manifest.FileHashes))
+            {
+                throw new InvalidDataException("压缩包内容与云端哈希清单不一致。");
+            }
+
             await ApplyContentAsync(contentDir, finalDir);
-            TryDelete(stagingRoot);
         }
         catch
         {
@@ -124,6 +160,10 @@ public static class HanfuMarkdownUpdater
         }
         finally
         {
+            if (stagingRoot != null)
+            {
+                TryDelete(stagingRoot);
+            }
             lock (UpdateLock)
             {
                 _isUpdating = false;
@@ -132,28 +172,232 @@ public static class HanfuMarkdownUpdater
     }
 
     /// <summary>
-    /// 按 GitHub 直链 → 各高速镜像的顺序依次尝试下载；返回实际成功的来源描述。
-    /// 「成功」的定义不仅是 HTTP 200，还要求落地文件非空且为合法 zip，否则切换下一来源。
+    /// 从 GitHub 直链及各镜像依次尝试获取云端校验清单；全部失败返回 null。
     /// </summary>
-    private static async Task<string> DownloadWithMirrorsAsync(string originalUrl, string destinationPath)
+    private static async Task<CloudManifest?> TryFetchCloudManifestAsync()
+    {
+        foreach (var (_, url) in BuildDownloadSources(LatestManifestDownloadUrl))
+        {
+            try
+            {
+                using var response = await HttpClient.GetAsync(
+                    url,
+                    HttpCompletionOption.ResponseHeadersRead);
+                response.EnsureSuccessStatusCode();
+                var bytes = await response.Content.ReadAsByteArrayAsync();
+                var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
+                var manifest = ParseCloudManifest(text);
+                if (manifest != null)
+                {
+                    return manifest;
+                }
+            }
+            catch
+            {
+                // 当前来源失败（网络错误 / 非 2xx / 内容非法），换下一个来源
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 解析清单文本：
+    /// <code>
+    /// zip=&lt;zip 的 SHA-256&gt;
+    /// file=&lt;文件 SHA-256&gt; &lt;相对路径&gt;
+    /// ...
+    /// </code>
+    /// </summary>
+    private static CloudManifest? ParseCloudManifest(string content)
+    {
+        string? zipSha256 = null;
+        var fileHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rawLine in content.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r').Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line.StartsWith("zip=", StringComparison.Ordinal))
+            {
+                var value = line.Substring(4).Trim();
+                if (IsSha256Hex(value))
+                {
+                    zipSha256 = value.ToLowerInvariant();
+                }
+            }
+            else if (line.StartsWith("file=", StringComparison.Ordinal))
+            {
+                var payload = line.Substring(5).TrimStart();
+                var separator = payload.IndexOf(' ');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var hash = payload.Substring(0, separator);
+                var path = payload.Substring(separator + 1).TrimStart();
+                if (path.StartsWith("./", StringComparison.Ordinal))
+                {
+                    path = path.Substring(2);
+                }
+                path = path.Replace('\\', '/');
+
+                if (path.Length == 0 || !IsSha256Hex(hash))
+                {
+                    continue;
+                }
+
+                fileHashes[path] = hash.ToLowerInvariant();
+            }
+        }
+
+        return fileHashes.Count == 0
+            ? null
+            : new CloudManifest { ZipSha256 = zipSha256, FileHashes = fileHashes };
+    }
+
+    private static bool IsSha256Hex(string value)
+    {
+        if (value.Length != 64)
+        {
+            return false;
+        }
+
+        foreach (var c in value)
+        {
+            var isHex = (c >= '0' && c <= '9') ||
+                        (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 判断目录内容与云端清单是否完全一致（文件集合与每个文件的 SHA-256 均相同）。
+    /// 与 zip 打包规则一致，忽略以 '.' 开头的路径。
+    /// </summary>
+    private static bool LocalContentMatches(string directory, IReadOnlyDictionary<string, string> expected)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return false;
+        }
+
+        try
+        {
+            var actual = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+            {
+                var relativePath = Path.GetRelativePath(directory, file).Replace('\\', '/');
+                if (IsDotPath(relativePath))
+                {
+                    continue;
+                }
+                actual[relativePath] = ComputeFileSha256(file);
+            }
+
+            if (actual.Count != expected.Count)
+            {
+                return false;
+            }
+
+            foreach (var (path, expectedHash) in expected)
+            {
+                if (!actual.TryGetValue(path, out var actualHash) ||
+                    !string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsDotPath(string relativePath)
+    {
+        foreach (var segment in relativePath.Split('/'))
+        {
+            if (segment.StartsWith(".", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ComputeFileSha256(string path)
+    {
+        using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            81920,
+            FileOptions.SequentialScan);
+        var hash = SHA256.HashData(stream);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static List<(string name, string url)> BuildDownloadSources(string originalUrl)
     {
         var sources = new List<(string name, string url)> { ("GitHub", originalUrl) };
         foreach (var prefix in DownloadMirrorPrefixes)
         {
             sources.Add((new Uri(prefix).Host, prefix + originalUrl));
         }
+        return sources;
+    }
 
+    /// <summary>
+    /// 按 GitHub 直链 → 各高速镜像的顺序依次尝试下载；返回实际成功的来源描述。
+    /// 「成功」的定义不仅是 HTTP 200，还要求落地文件非空、为合法 zip，
+    /// 且（有云端清单时）文件 SHA-256 与清单中的 zip 哈希一致，否则切换下一来源。
+    /// </summary>
+    private static async Task<string> DownloadWithMirrorsAsync(
+        string originalUrl,
+        string destinationPath,
+        string? expectedZipSha256)
+    {
         var errors = new List<string>();
-        foreach (var (name, url) in sources)
+        foreach (var (name, url) in BuildDownloadSources(originalUrl))
         {
             try
             {
                 await DownloadFileAsync(url, destinationPath);
-                if (IsValidZip(destinationPath))
+                if (!IsValidZip(destinationPath))
                 {
-                    return name;
+                    errors.Add($"{name}：返回内容不是 zip");
+                    TryDeleteFile(destinationPath);
+                    continue;
                 }
-                errors.Add($"{name}：返回内容不是 zip");
+
+                if (!string.IsNullOrEmpty(expectedZipSha256))
+                {
+                    var actualSha256 = ComputeFileSha256(destinationPath);
+                    if (!string.Equals(actualSha256, expectedZipSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        errors.Add($"{name}：SHA-256 与云端清单不一致");
+                        TryDeleteFile(destinationPath);
+                        continue;
+                    }
+                }
+
+                return name;
             }
             catch (Exception ex)
             {

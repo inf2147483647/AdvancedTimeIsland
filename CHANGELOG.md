@@ -1,3 +1,8 @@
+## [2.0.7.3]
+
+### 优化
+- **优化汉服 Markdown 资源包下载下载逻辑**：只有 EnableExperimentalFeatures（插件实验性功能） 、 EnableHanfuGuide（启用汉服页面） 、IsDebugOptionsEnabled(宿主的调试选项) 三者同时开启时，才启动汉服 Markdown 热更新
+
 ## [2.0.7.2]
 
 ### 新增
