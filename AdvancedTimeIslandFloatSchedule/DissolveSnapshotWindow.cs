@@ -77,12 +77,12 @@ internal sealed class DissolveSnapshotWindow : Window
             }
         }
         _root = new Panel { Width = dipW, Height = dipH, IsHitTestVisible = false };
-        _root.Children.Add(new Image
+        // 不能用 Avalonia 自带 Image 控件：它内部的两参数 DrawImage 在高 DPI 下会把 DIP 尺寸当像素源矩形，
+        // 只取快照左上角 1/scale 的区域拉伸铺满（用户看到"放大到左上角一块"）。改用自绘控件显式传像素源矩形。
+        _root.Children.Add(new SnapshotImageView(bmp)
         {
-            Source = bmp,
             Width = dipW,
             Height = dipH,
-            Stretch = Stretch.Fill,
             IsHitTestVisible = false,
         });
 
@@ -147,5 +147,20 @@ internal sealed class DissolveSnapshotWindow : Window
             try { desktop.Shutdown(); return; } catch { }
         }
         Environment.Exit(0);
+    }
+}
+
+/// <summary>按像素源矩形 1:1 铺满显示快照位图（绕开 Avalonia Image 控件在高 DPI 下的源矩形 bug）。</summary>
+internal sealed class SnapshotImageView : Control
+{
+    private readonly WriteableBitmap _bitmap;
+
+    public SnapshotImageView(WriteableBitmap bitmap) => _bitmap = bitmap;
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+        var srcPx = new Rect(0, 0, _bitmap.PixelSize.Width, _bitmap.PixelSize.Height);
+        context.DrawImage(_bitmap, srcPx, new Rect(0, 0, Bounds.Width, Bounds.Height));
     }
 }

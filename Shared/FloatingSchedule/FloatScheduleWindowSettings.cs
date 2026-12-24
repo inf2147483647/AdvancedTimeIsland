@@ -77,8 +77,10 @@ public sealed class FloatScheduleWindowSettings
     public bool GlowEnabled { get; set; } = true;
     /// <summary>装饰边框开关（材质=3/4 时强制关）。</summary>
     public bool BorderEnabled { get; set; } = false;
-    /// <summary>边框预设：0画框 1黑板 2Win7 3XP 4Win10 5Win11 6HarmonyOS。</summary>
+    /// <summary>边框预设：0画框 1黑板 2Win7 3XP 4Win10 5Win11 6HarmonyOS（已停用，仅保留兼容，渲染不再使用）。</summary>
     public int BorderPreset { get; set; } = 0;
+    /// <summary>装饰边框宽度（px，默认 1）。</summary>
+    public double BorderWidth { get; set; } = 1.0;
     /// <summary>边框自定义颜色开关（关=用预设内置主色）。</summary>
     public bool BorderColorEnabled { get; set; } = false;
     /// <summary>边框自定义颜色（0xAARRGGBB）。</summary>

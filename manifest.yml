@@ -16,3 +16,8 @@ supportedOSPlatforms:
 dependencies:
   - id: lrs2187.sai
     isRequired: false
+  # DutyIsland 为可选依赖：安装并启用后本插件通过公共接口读取值日表；
+  # 声明为依赖可让宿主把 DutyIsland.Interface 程序集委托给 DutyIsland 自己的加载上下文，
+  # 保证 IAppHost.TryGetService<IDutyPlanService>() 的类型标识一致。未安装时功能不受影响。
+  - id: lrs2187.duty
+    isRequired: false

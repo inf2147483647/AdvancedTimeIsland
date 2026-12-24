@@ -169,6 +169,7 @@ internal sealed class FloatScheduleChildWindow : Window
             _nativeTouchDragActive = false;
             try { _fpsMeter?.Dispose(); } catch { }
             _fpsMeter = null;
+            StopGlassTimer();   // 窗口关闭：停采样节拍器并归还排除捕获
             FloatScheduleVideoMaterial.Detach(_card);
             // 【桌面图标层】父窗口（explorer 的 Progman/WorkerW）销毁会**连带销毁**本窗口，
             //  这条路径不经过 Closing、无法拦下，窗口已不可恢复 → 用专用退出码退出，
@@ -395,6 +396,18 @@ internal sealed class FloatScheduleChildWindow : Window
         _ = RefreshGlassBackdropAsync();     // 先把采样参数（句柄/尺寸/DPI）填进缓存
     }
 
+    /// <summary>
+    /// 停止液态玻璃采样节拍器并归还采样期间持有的捕获排除。
+    /// 节拍器是独立后台线程、没有"无调用自动停"：只要还在跑，每拍都会进 CaptureAndRefract →
+    /// EnsureCaptureExclusion 把窗口设回 WDA_EXCLUDEFROMCAPTURE，导致材质切离液态玻璃后窗口仍截不到。
+    /// </summary>
+    void StopGlassTimer()
+    {
+        var ticker = Interlocked.Exchange(ref _glassTicker, null);
+        if (ticker != null) { try { ticker.Dispose(); } catch { } }
+        _glass.ReleaseCaptureExclusion();
+    }
+
     // 采样率 → 定时器间隔（Hz 1~240）—— 调度由 FloatScheduleHighResTicker 负责，此处不再需要
 
     // ===== 【拖动位移帧 ↔ 渲染帧同步】把"窗口位置 + 玻璃背景"的提交挂到 Avalonia 的渲染帧上 =====
@@ -570,6 +583,9 @@ internal sealed class FloatScheduleChildWindow : Window
     void SampleGlassBackdrop()
     {
         if (!_glassSampleAllowed) return;                                     // 隐藏 / 过渡动画中：不采样
+        // 【材质守卫】当前材质不是液态玻璃 → 本拍不采样，并归还采样期间持有的捕获排除
+        //   （兜底热切换材质时 StopGlassTimer 还没跑到 / 竞态里残留的一拍）。
+        if (_snap.Material != 3) { _glass.ReleaseCaptureExclusion(); return; }
         if (Interlocked.Exchange(ref _glassWorkerBusy, 1) == 1)
         {
             // 【看门狗】抓帧偶发会被系统调用卡住，busy 卡在 1 就会永久跳过所有采样（背景冻结在旧画面上）。
@@ -1191,8 +1207,10 @@ internal sealed class FloatScheduleChildWindow : Window
         _snap = s;
         // 【空窗期占位】快照带回"上次退出时的卡片尺寸"→ 同步占位块大小与配色（模型已到时零开销返回）
         UpdateLoadingPlaceholderVisual();
-        // 离开液态玻璃（方案2 采样）→ 归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
-        if (s.Material != 3) _glass.ReleaseCaptureExclusion();
+        // 离开液态玻璃（方案2 采样）→ 停止采样节拍器并归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
+        // 进入液态玻璃 → 确保节拍器在跑（子进程可能以非液态玻璃启动，之后才切到液态玻璃）。
+        if (s.Material != 3) StopGlassTimer();
+        else StartGlassTimer();
         Program.FollowHostLifetime = s.FollowHostLifetime;   // 热更新（看门狗触发时读最新值）
 
         // 【修复：重启时位置被重置（根因一）】必须在**第一次收到任意设置快照**时应用位置，
@@ -1257,7 +1275,8 @@ internal sealed class FloatScheduleChildWindow : Window
             || prev.CustomVideoPath != s.CustomVideoPath
             || prev.MarginTop != s.MarginTop || prev.MarginBottom != s.MarginBottom
             || prev.MarginLeft != s.MarginLeft || prev.MarginRight != s.MarginRight
-            || prev.DarkTheme != s.DarkTheme || prev.TintArgb != s.TintArgb)
+            || prev.DarkTheme != s.DarkTheme || prev.TintArgb != s.TintArgb
+            || prev.BorderWidth != s.BorderWidth)
         {
             ApplyTransparency();   // 材质联动窗口系统背板（云母 / 亚克力，深浅主题变体随 DarkTheme）
             if (_lastModel != null) { try { RenderModel(_lastModel); } catch { } }
@@ -2019,7 +2038,8 @@ internal sealed class FloatScheduleChildWindow : Window
             // 【嵌入桌面 / 壁纸层不需要"防自采"】折射源是壁纸位图，不会拍到自己，采样期不需要捕获排除。
             //   此时即使防截图关闭也要归还历史排除，否则用户关了防截图却依然截不到窗口。
             bool embedded = FloatScheduleDesktopHost.IsAttached(hwnd);
-            if (!_snap.PreventCapture && !embedded && _glass.IsCaptureExclusionActive) return;
+            // 只有材质=液态玻璃（采样真的在跑）时排除才算采样持有；否则残留排除必须归还。
+            if (!_snap.PreventCapture && !embedded && _snap.Material == 3 && _glass.IsCaptureExclusionActive) return;
             // 先归还液态玻璃采样期间的临时排除，再按用户设置写亲和性（避免把用户新开的"防截图"覆盖掉）。
             _glass.ReleaseCaptureExclusion();
             // 捕获亲和性：方案2 采样期间临时排除自身（不支持截图）；方案1 不排除（支持截图）。
@@ -3416,8 +3436,8 @@ internal sealed class FloatScheduleChildWindow : Window
             videoPath: _snap.CustomVideoPath,
             belowContent: _glow);   // 光晕 / 粒子插在材质装饰层之上、文本层之下
         FloatScheduleMaterialApplier.ApplyBorder(_card,
-            _snap.BorderEnabled && _snap.Material != 3 && _snap.Material != 4,
-            _snap.BorderPreset, _snap.BorderColorEnabled, _snap.BorderColor);
+            _snap.Material, _snap.BorderEnabled,
+            _snap.BorderWidth, _snap.BorderColorEnabled, _snap.BorderColor, _snap.DarkTheme);
         _refs = refs;
         try { UpdateFpsMeter(); } catch { }
         // 逐字自动反色：布局完成（Render 优先级）之后按最新玻璃背景色格刷一次初始黑/白字

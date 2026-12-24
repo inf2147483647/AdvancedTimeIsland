@@ -6,6 +6,8 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
 using ClassIsland.Core.Attributes;
 using ClassIsland.Core.Enums.SettingsWindow;
 
@@ -29,8 +31,8 @@ public class IssueFeedbackPage : HanfuPageTemplate
     /// <summary>已创建的按钮，供主题切换时统一刷新配色。</summary>
     private readonly List<Button> _feedbackButtons = new();
 
-    /// <summary>「开发节奏说明」InfoBar 是否已在本进程内被关闭（关闭后不再重复弹出）。</summary>
-    private static bool _devPaceNoticeDismissed;
+    /// <summary>各提交按钮内的 Issue 数量徽章图片（由 <see cref="IssueBadgeHelper"/> 在后台预取/周期刷新）。</summary>
+    private readonly Dictionary<IssueBadgePlatform, Image> _badgeImages = new();
 
     protected override void BuildContent(StackPanel panel)
     {
@@ -44,44 +46,48 @@ public class IssueFeedbackPage : HanfuPageTemplate
             Margin = new Thickness(0, 8, 0, 0)
         };
 
-        AddFeedbackButton(buttonPanel, "GitHub提交issue", GitHubIssueUrl);
-        AddFeedbackButton(buttonPanel, "GitCode提交issue", GitCodeIssueUrl);
+        AddFeedbackButton(buttonPanel, "GitHub提交issue", GitHubIssueUrl, IssueBadgePlatform.GitHub);
+        AddFeedbackButton(buttonPanel, "GitCode提交issue", GitCodeIssueUrl, IssueBadgePlatform.GitCode);
 
         panel.Children.Add(buttonPanel);
-
-        // 公告置于两个提交入口下方
-        AddDevPaceNotice(panel);
     }
 
-    /// <summary>
-    /// 页面底部公告：以 FA InfoBar（Informational 级别、可关闭）呈现当前开发节奏，
-    /// 配色与关闭按钮由 FluentAvalonia 官方控件提供，随主题深浅自适应。
-    /// </summary>
-    private static void AddDevPaceNotice(StackPanel panel)
+    private void AddFeedbackButton(StackPanel panel, string text, string url, IssueBadgePlatform? badgePlatform = null)
     {
-        if (_devPaceNoticeDismissed)
+        var textBlock = new TextBlock
         {
-            return;
+            Text = text,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        content.Children.Add(textBlock);
+
+        if (badgePlatform is { } platform)
+        {
+            // 徽章由 IssueBadgeHelper 在插件初始化时预取并每 5 分钟刷新，
+            // 尚未加载成功前隐藏，避免文字旁出现空白占位。
+            var badgeImage = new Image
+            {
+                Height = 20,
+                Stretch = Stretch.Uniform,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = false
+            };
+            content.Children.Add(badgeImage);
+            _badgeImages[platform] = badgeImage;
+            ApplyBadge(platform, IssueBadgeHelper.GetCurrent(platform));
         }
 
-        var infoBar = FluentAvaloniaCompatibilityHelper.CreateInfoBar();
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Severity",
-            FluentAvaloniaCompatibilityHelper.GetInfoBarSeverityInformational());
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Message",
-            "当前开发节奏以 UI/UX 优化为主，在今后会持续完善。欢迎 issue 反馈。");
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "IsOpen", true);
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "IsClosable", true);
-        FluentAvaloniaCompatibilityHelper.SetInfoBarProperty(infoBar, "Margin", new Thickness(0, 16, 0, 0));
-        FluentAvaloniaCompatibilityHelper.AddInfoBarClosedHandler(infoBar, (_, _) => _devPaceNoticeDismissed = true);
-
-        panel.Children.Add(infoBar);
-    }
-
-    private void AddFeedbackButton(StackPanel panel, string text, string url)
-    {
         var button = new Button
         {
-            Content = text,
+            Content = content,
             FontSize = 16,
             Padding = new Thickness(16, 12),
             CornerRadius = new CornerRadius(8),
@@ -94,6 +100,45 @@ public class IssueFeedbackPage : HanfuPageTemplate
         button.Click += (_, _) => OpenUrl(url);
 
         panel.Children.Add(button);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        IssueBadgeHelper.Updated += OnIssueBadgeUpdated;
+        foreach (var platform in _badgeImages.Keys)
+        {
+            ApplyBadge(platform, IssueBadgeHelper.GetCurrent(platform));
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        IssueBadgeHelper.Updated -= OnIssueBadgeUpdated;
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnIssueBadgeUpdated(IssueBadgePlatform platform, Bitmap bitmap)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyBadge(platform, bitmap);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => ApplyBadge(platform, bitmap));
+        }
+    }
+
+    private void ApplyBadge(IssueBadgePlatform platform, Bitmap? bitmap)
+    {
+        if (bitmap == null || !_badgeImages.TryGetValue(platform, out var badgeImage))
+        {
+            return;
+        }
+
+        badgeImage.Source = bitmap;
+        badgeImage.IsVisible = true;
     }
 
     private static void OpenUrl(string url)
@@ -120,6 +165,17 @@ public class IssueFeedbackPage : HanfuPageTemplate
             : new SolidColorBrush(Color.Parse("#E8E8E8"));
         // 已开发（可用）状态：文字用主题强调色
         button.Foreground = GetAccentBrush();
+        // 按钮内容改为 StackPanel 后 TextBlock 不继承 Button.Foreground，需同步强调色
+        if (button.Content is StackPanel contentPanel)
+        {
+            foreach (var child in contentPanel.Children)
+            {
+                if (child is TextBlock contentText)
+                {
+                    contentText.Foreground = button.Foreground;
+                }
+            }
+        }
         button.BorderBrush = isDark
             ? new SolidColorBrush(Color.Parse("#444444"))
             : new SolidColorBrush(Color.Parse("#CCCCCC"));

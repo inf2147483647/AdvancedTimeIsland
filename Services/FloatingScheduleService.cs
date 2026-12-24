@@ -273,6 +273,16 @@ public class FloatingScheduleService : IHostedService, IDisposable
     //   结束拖拽（EndDragAv）再恢复重设一次。系统移动窗口自身会保持其所在层，拖动这短暂时间不重设 z-order 无副作用。
     private bool _suppressTopmostRefreshAv;
 
+    // ========== 切换预设临时置顶 ==========
+    //  切换预设时若当前层级非置顶，临时以置顶层级展示 3 秒再恢复当前实际层级设置。
+    //  覆盖状态只存在于内存中（不写设置），渲染与独立进程快照统一走 EffectiveWindowLayerAv；
+    //  期间用户显式改层级 → 先取消覆盖（见 OnSettingsPropertyChanged），新层级立即生效，3 秒后不再回写旧层级。
+    private const int PresetSwitchTempTopmostMsAv = 3000;
+    private bool _tempTopmostActiveAv;
+    private int _tempTopmostGenerationAv;
+    private FloatingScheduleWindowLayer EffectiveWindowLayerAv =>
+        _tempTopmostActiveAv ? FloatingScheduleWindowLayer.Topmost : _settings.FloatingScheduleWindowLayer;
+
     // ========== 果冻效果（拖动横向拉伸 + 松手弹簧回弹） ==========
     //  数学复用 Shared/FloatingSchedule/FloatScheduleJelly（与独立子进程同一份实现）；
     //  这里只负责 Avalonia 侧的 RenderTransform 与回弹定时器，变换挂在 _containerBorder 上
@@ -1080,6 +1090,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     // ===================== 窗口管理 =====================
     private void Stop()
     {
+        CancelTemporaryTopmostAv();
         _allowClose = true;
         _skipNextIndependentConnectedRefreshAv = false;
         try { _timer?.Stop(); } catch { }
@@ -1100,6 +1111,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         CancelHideShowAv();
         CancelDissolveHideAv(resumeSampling: false);
         StopRenderKeepAliveAv();   // 停止渲染帧保温（窗口即将销毁）
+        StopGlassTimerAv();        // 停止液态玻璃采样节拍器并归还排除捕获（窗口即将销毁）
         try { _edgeEvalCtsAv?.Cancel(); } catch { }
         try { _backdropCornerRebuildCtsAv?.Cancel(); } catch { }
         // 【桌面图标层】停 explorer 看门狗（窗口即将销毁，避免重建循环）
@@ -2208,7 +2220,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             //  与拖动位移争抢 DWM 桌面合成 → 桌面图标/悬浮窗反复重绘闪烁。
             //  拖拽结束（EndDragAv）会先置 false 再调用本方法恢复 z-order，故拖动暂停重设安全无副作用。
             if (_suppressTopmostRefreshAv) return;
-            var layer = _settings.FloatingScheduleWindowLayer;
+            var layer = EffectiveWindowLayerAv;
             // 【进出桌面系层级必须重置抓屏后端】SetParent（壁纸层还有 0x052C 重构桌面窗口树）会让
             //   Desktop Duplication 会话静默失效：不抛异常、也不再产出新合成帧 → 回到普通窗口后
             //   玻璃永远停在旧画面上（"从嵌入状态恢复后抓屏瘫痪"）。
@@ -3122,6 +3134,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void OnSettingsPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (string.IsNullOrEmpty(e.PropertyName)) return;
+        // 【临时置顶冲突】显式层级设置变更优先于预设切换的临时置顶：必须在下面推送独立进程快照之前取消覆盖，
+        //  否则快照仍带 Layer=1；取消后本次变更按新层级立即生效，原 3 秒计时器因代数变化自动作废、不会再恢复旧层级。
+        if (e.PropertyName == nameof(PluginSettings.FloatingScheduleWindowLayer))
+            CancelTemporaryTopmostAv();
         // 【独立进程模式】悬浮窗行为/位置类设置变化 → 立即重推设置快照（子进程热应用，无需重启 ClassIsland）；
         //  子进程只在 Init 时应用位置，拖拽后位置由子进程回报，Settings 中的 Position 变化不回推位置。
         if (e.PropertyName!.StartsWith("FloatingSchedule", StringComparison.Ordinal) &&
@@ -3239,6 +3255,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             case nameof(PluginSettings.FloatingScheduleCustomBackgroundPath):
             case nameof(PluginSettings.FloatingScheduleBorderEnabled):
             case nameof(PluginSettings.FloatingScheduleBorderPreset):
+            case nameof(PluginSettings.FloatingScheduleBorderWidth):
             case nameof(PluginSettings.FloatingScheduleBorderColorEnabled):
             case nameof(PluginSettings.FloatingScheduleBorderColor):
             case nameof(PluginSettings.FloatingScheduleFontEnabled):
@@ -3432,6 +3449,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             DetachTopmostRefreshAv();
             try { _randomTitleTimerAv?.Stop(); } catch { }
             CancelDissolveHideAv(resumeSampling: false);
+            StopGlassTimerAv();   // 窗口即将销毁：停采样节拍器并归还排除捕获
             HideWindow();
             FloatScheduleVideoMaterial.Detach(_containerBorder);   // 视频材质：窗口销毁前停止解码
             if (_window != null)
@@ -3672,7 +3690,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 //   所以采样期不需要任何捕获排除。此时即使防截图关闭，也必须归还历史排除 ——
                 //   否则用户明明关了防截图，窗口却依然截不到（排除被采样期"持有着"而没人释放）。
                 bool embedded = hwnd != IntPtr.Zero && FloatScheduleDesktopHost.IsAttached(hwnd);
-                if (!want && !embedded && _glassAv.IsCaptureExclusionActive) return;
+                // 只有"材质=液态玻璃（采样真的在跑）"时排除才算采样持有；材质已切走而排除还残留
+                //   （旧版节拍器没停的遗留态）时不能再让位，必须继续往下归还排除并写 WDA_NONE。
+                bool glassSampling = ResolveMaterialAv() == 3;
+                if (!want && !embedded && glassSampling && _glassAv.IsCaptureExclusionActive) return;
                 // 先归还液态玻璃采样期间的临时排除，再按用户设置写亲和性。
                 _glassAv.ReleaseCaptureExclusion();
                 if (hwnd != IntPtr.Zero)
@@ -3787,7 +3808,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // WS_EX_NOACTIVATE 规则（对齐 ClassIsland：开启穿透时三件套一起置位）：
         //  - 穿透开启：永不激活（穿透窗口无需交互，且避免抢焦点/被系统提升 z-order）；
         //  - 穿透关闭：置底窗口永不激活（激活会被系统强制提升 z-order），置顶窗口允许正常激活交互。
-        if (through || _settings.FloatingScheduleWindowLayer != FloatingScheduleWindowLayer.Topmost)
+        if (through || EffectiveWindowLayerAv != FloatingScheduleWindowLayer.Topmost)
             ex |= WS_EX_NOACTIVATE_AV;
         else
             ex &= ~WS_EX_NOACTIVATE_AV;
@@ -6060,8 +6081,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     /// </summary>
     private void PublishModelAv(FloatScheduleRenderModel model)
     {
-        // 离开液态玻璃（方案2 采样）→ 归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
-        if (ResolveMaterialAv() != 3) _glassAv.ReleaseCaptureExclusion();
+        // 离开液态玻璃（方案2 采样）→ 停掉采样节拍器并归还采样期间的排除捕获（对齐 cf78b44 的 RestoreAffinity）。
+        // 【必须连节拍器一起停】只 Release 不停节拍器时，下一拍又会 EnsureCaptureExclusion 把窗口设回
+        //   WDA_EXCLUDEFROMCAPTURE → 用户关了防截图，悬浮窗依然截不到（只有每 5s 全量刷新那一下放行约 60ms）。
+        if (ResolveMaterialAv() != 3) StopGlassTimerAv();
         // 独立进程模式优先：进程内窗口对象可能仍存活（Connected 后只 Hide 未销毁），不能再走进程内渲染。
         // 仅在 IndependentRequested（含子进程尚未连上的启动阶段）时缓存模型，连上后由 Init 补发；
         // 子进程失败回退进程内时 IndependentRequested 为 false，仍走下方进程内渲染。
@@ -6101,10 +6124,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
             ApplyWindowTransparencyAv();
             // 装饰边框（液态玻璃/古卷下强制关）
             FloatScheduleMaterialApplier.ApplyBorder(_containerBorder,
-                _settings.FloatingScheduleBorderEnabled && matAv != 3 && matAv != 4,
-                (int)_settings.FloatingScheduleBorderPreset,
+                matAv,
+                _settings.FloatingScheduleBorderEnabled,
+                _settings.FloatingScheduleBorderWidth,
                 _settings.FloatingScheduleBorderColorEnabled,
-                _settings.FloatingScheduleBorderColor);
+                _settings.FloatingScheduleBorderColor,
+                ResolveFloatingDarkThemeAv());
             // 指针光晕 / 粒子（独立渲染层）：仅液态玻璃 + 用户开启「光感效果」时启用
             if (_glowAv != null)
             {
@@ -6273,6 +6298,20 @@ public class FloatingScheduleService : IHostedService, IDisposable
             () => SampleGlassBackdropAv());   // 【后台线程直接采样】拖动时 UI 线程被拖动循环占满，
                                               // 若采样还要先 Post 回 UI 排队，背景就会明显滞后于窗口位置。
         _ = RefreshGlassBackdropAvAsync();    // 先把采样参数（句柄/尺寸/DPI）填进缓存
+    }
+
+    /// <summary>
+    /// 停止液态玻璃采样节拍器，并立即归还采样期间持有的捕获排除。
+    /// 【为什么必须显式停】节拍器是独立后台线程，没有"无调用自动停"；只要它还在跑，
+    /// 每一拍都会进 CaptureAndRefract → EnsureCaptureExclusion 把窗口重新设成 WDA_EXCLUDEFROMCAPTURE，
+    /// 于是材质切离液态玻璃后窗口仍被排除出截图/录屏（防截图关闭也截不到）。
+    /// 调用点：切离液态玻璃（PublishModelAv）、窗口销毁（Stop / CloseInProcessWindowAv）。
+    /// </summary>
+    void StopGlassTimerAv()
+    {
+        var ticker = Interlocked.Exchange(ref _glassTickerAv, null);
+        if (ticker != null) { try { ticker.Dispose(); } catch { } }
+        _glassAv.ReleaseCaptureExclusion();
     }
 
     // 采样率 → 定时器间隔（Hz 1~240）—— 调度由 FloatScheduleHighResTicker 负责，此处不再需要
@@ -6455,6 +6494,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
     void SampleGlassBackdropAv()
     {
         if (!_glassSampleAllowedAv) return;                                  // 隐藏 / 过渡动画中：不采样
+        // 【材质守卫】当前材质不是液态玻璃 → 本拍不采样，并归还采样期间持有的捕获排除。
+        //   兜底"热切换材质时 StopGlassTimerAv 还没跑到 / 竞态里残留一拍"：只要这里不判材质，
+        //   节拍器每一拍都会 EnsureCaptureExclusion 把窗口设回 WDA_EXCLUDEFROMCAPTURE。
+        if (ResolveMaterialAv() != 3) { _glassAv.ReleaseCaptureExclusion(); return; }
         if (Interlocked.Exchange(ref _glassWorkerBusyAv, 1) == 1)
         {
             // 【看门狗】BitBlt / SetWindowDisplayAffinity 在窗口隐藏-显示、远程会话重配捕获时可能长时间不返回，
@@ -6822,7 +6865,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         bool borderOn = _settings.FloatingScheduleBorderEnabled && mat != 3 && mat != 4;
         return new FloatScheduleWindowSettings
         {
-            Layer = (int)_settings.FloatingScheduleWindowLayer,
+            Layer = (int)EffectiveWindowLayerAv,
             TopmostRefreshMode = (int)_settings.FloatingScheduleTopmostRefreshMode,
             ClickThrough = _settings.FloatingScheduleClickThrough,
             HoverFade = _settings.FloatingScheduleHoverFade,
@@ -6859,6 +6902,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             GlowEnabled = _settings.FloatingScheduleGlowEnabled && mat == 3,
             BorderEnabled = borderOn,
             BorderPreset = (int)_settings.FloatingScheduleBorderPreset,
+            BorderWidth = Math.Clamp(_settings.FloatingScheduleBorderWidth, 0.0, 8.0),
             BorderColorEnabled = _settings.FloatingScheduleBorderColorEnabled,
             BorderColor = _settings.FloatingScheduleBorderColor,
             ShowFps = _settings.FloatingScheduleShowFps,
@@ -6972,6 +7016,62 @@ public class FloatingScheduleService : IHostedService, IDisposable
 
     /// <summary>悬浮窗默认放置位置（物理像素），与 PluginSettings 位置字段初始值一致。</summary>
     private static readonly PixelPoint DefaultWindowPositionAv = new(100, 100);
+
+    /// <summary>
+    /// 切换预设时临时置顶 3 秒后恢复当前层级设置（供高级外观的预设卡片点击调用）。
+    /// 当前层级本来就是置顶时不处理；已在临时置顶期间再次调用会重新计时 3 秒。
+    /// 期间若在设置里改了层级，<see cref="OnSettingsPropertyChanged"/> 会先取消本覆盖，让新层级立即生效且不再回滚。
+    /// </summary>
+    public void FlashTemporaryTopmostForPresetSwitch()
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(FlashTemporaryTopmostForPresetSwitch);
+            return;
+        }
+        // 实际层级已是置顶：无需临时覆盖；若此前有未结束的临时覆盖也一并取消（显式置顶保持生效）。
+        if (_settings.FloatingScheduleWindowLayer == FloatingScheduleWindowLayer.Topmost)
+        {
+            CancelTemporaryTopmostAv();
+            return;
+        }
+        _tempTopmostActiveAv = true;
+        int generation = ++_tempTopmostGenerationAv;
+        ApplyEffectiveWindowLayerAfterTempTopmostChangeAv();
+        _ = RestoreWindowLayerAfterTemporaryTopmostAsync(generation);
+    }
+
+    async Task RestoreWindowLayerAfterTemporaryTopmostAsync(int generation)
+    {
+        try { await Task.Delay(PresetSwitchTempTopmostMsAv).ConfigureAwait(false); }
+        catch { return; }
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (generation != _tempTopmostGenerationAv || !_tempTopmostActiveAv) return;
+            _tempTopmostActiveAv = false;
+            ApplyEffectiveWindowLayerAfterTempTopmostChangeAv();
+        });
+    }
+
+    /// <summary>临时置顶覆盖开始/结束时，把新的有效层级下发给当前渲染侧（内置窗口或独立子进程）。</summary>
+    void ApplyEffectiveWindowLayerAfterTempTopmostChangeAv()
+    {
+        try
+        {
+            if (IndependentRequested)
+                PublishIndependentSettingsAv();
+            else
+                ApplyWindowLayer();
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "切换预设临时置顶应用层级异常（忽略）"); }
+    }
+
+    /// <summary>取消临时置顶覆盖并让仍在等待的 3 秒恢复任务作废（不主动应用层级，由调用方按新设置应用）。</summary>
+    void CancelTemporaryTopmostAv()
+    {
+        _tempTopmostGenerationAv++;
+        _tempTopmostActiveAv = false;
+    }
 
     /// <summary>
     /// 复位窗口位置：把悬浮窗强制放回默认位置 (100, 100)，并清掉贴边停靠状态（否则贴边逻辑
