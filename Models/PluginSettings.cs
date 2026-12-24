@@ -268,6 +268,7 @@ public class PluginSettings : INotifyPropertyChanged
     private string _floatingScheduleCustomVideoPath = "";   // 视频材质：本地视频文件路径（静音 + 循环播放）
     // 边框
     private bool _floatingScheduleBorderEnabled = false;
+    private double _floatingScheduleBorderWidth = 1.0;   // 边框宽度（px，默认 1：对齐 2.0.4.1 旧版悬浮窗）
     private FloatingScheduleBorderPreset _floatingScheduleBorderPreset = FloatingScheduleBorderPreset.PictureFrame;
     private bool _floatingScheduleBorderColorEnabled = false;
     private uint _floatingScheduleBorderColor = 0xFFB8860B;  // 画框暖金默认（AARRGGBB）
@@ -1404,7 +1405,21 @@ public class PluginSettings : INotifyPropertyChanged
         }
     }
 
-    /// <summary>边框预设样式（画框/黑板/Win7/XP/Win10/Win11/HarmonyOS）。</summary>
+    /// <summary>装饰边框宽度（px，0.0~8.0，步长 0.2，默认 1，对齐 2.0.4.1 旧版悬浮窗）。</summary>
+    public double FloatingScheduleBorderWidth
+    {
+        get => _floatingScheduleBorderWidth;
+        set
+        {
+            if (_floatingScheduleBorderWidth != value)
+            {
+                _floatingScheduleBorderWidth = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    /// <summary>边框预设样式（已停用，保留字段兼容旧配置；渲染不再使用）。</summary>
     public FloatingScheduleBorderPreset FloatingScheduleBorderPreset
     {
         get => _floatingScheduleBorderPreset;

@@ -1,5 +1,5 @@
 // ATI 高级外观 · 独立编辑器窗口（非 CI 设置页）。
-// 三栏：左导航（窗口/文本/表格/主题/调试）+ 中部设置项 + 右侧 1:1 实时预览（可拖动、滚轮缩放）。
+// 三栏：左导航（预设/窗口/文本/表格/主题/调试/其他）+ 中部设置项 + 右侧 1:1 实时预览（可拖动、滚轮缩放）。
 // 读写与悬浮窗共用的 PluginSettings；任何改动即时写回（悬浮窗经 INPC 热应用）并刷新预览。
 using System;
 using System.Collections.Generic;
@@ -18,6 +18,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -286,11 +287,13 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         // 窗口/主题/调试直接取宿主设置页注册的字形，文本/表格取同字体的 DocumentTextRegular / TableRegular。
         var entries = new (string Title, string Glyph)[]
         {
+            ("预设", "\uF05B"),
             ("窗口", "\uF485"),
             ("文本", "\uE74F"),
             ("表格", "\uF0EB"),
             ("主题", "\uE6AF"),
             ("调试", "\uE2C8"),
+            ("其他", "\uEBAC"),
         };
         // 直接复用宿主同款 FluentAvalonia NavigationView（含官方模板的导航项样式与宿主全局资源），
         // OpenPaneLength 与宿主 SettingsWindowNew 保持一致（283），确保高度、图标/文字间距、选中指示条、
@@ -622,11 +625,13 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     {
         _centerHost.Content = idx switch
         {
-            0 => BuildWindowPanel(),
-            1 => BuildTextPanel(),
-            2 => BuildTablePanel(),
-            3 => BuildThemePanel(),
-            4 => BuildDebugPanel(),
+            0 => BuildPresetPanel(),
+            1 => BuildWindowPanel(),
+            2 => BuildTextPanel(),
+            3 => BuildTablePanel(),
+            4 => BuildThemePanel(),
+            5 => BuildDebugPanel(),
+            6 => BuildOtherPanel(),
             _ => new StackPanel(),
         };
     }
@@ -640,6 +645,183 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
     };
 
     // ===================== 各分区 UI =====================
+    Control BuildPresetPanel()
+    {
+        // 预设卡片列表：卡片样式参考宿主「主题」页（328×150 封面图 + 底部渐变遮罩 + 左下角标题）；
+        // 点击卡片即应用该预设，当前预设的卡片右下角显示对号。
+        var cards = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            ItemHeight = 150,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        cards.Children.Add(BuildPresetCard("默认", "Assets/AppearancePresets/default.jpg", IsDefaultAppearance(_s), ApplyDefaultPreset));
+        return cards;
+    }
+
+    void ApplyDefaultPreset()
+    {
+        // 切换预设时：悬浮窗非置顶 → 临时置顶 3 秒展示效果，随后由服务恢复当前层级（期间改层级则由新设置接管）。
+        try { ClassIsland.Shared.IAppHost.TryGetService<FloatingScheduleService>()?.FlashTemporaryTopmostForPresetSwitch(); }
+        catch { }
+        ResetAppearanceToDefaults();
+    }
+
+    /// <summary>判断当前高级外观设置是否与「默认」预设完全一致（用于在卡片右下角显示当前预设对号；不额外持久化选中状态）。</summary>
+    static bool IsDefaultAppearance(PluginSettings s)
+    {
+        var d = new PluginSettings();
+        return s.FloatingScheduleMaterial == d.FloatingScheduleMaterial
+            && s.FloatingScheduleJellyEnabled == d.FloatingScheduleJellyEnabled
+            && s.FloatingScheduleGlowEnabled == d.FloatingScheduleGlowEnabled
+            && s.FloatingScheduleCornerRadius == d.FloatingScheduleCornerRadius
+            && s.FloatingScheduleMaterialIntensity == d.FloatingScheduleMaterialIntensity
+            && s.FloatingScheduleGlassSampleRateHz == d.FloatingScheduleGlassSampleRateHz
+            && s.FloatingScheduleGlassCapturePredictionFrames == d.FloatingScheduleGlassCapturePredictionFrames
+            && s.FloatingScheduleGlassCaptureMode == d.FloatingScheduleGlassCaptureMode
+            && s.FloatingScheduleGlassVSync == d.FloatingScheduleGlassVSync
+            && string.Equals(s.FloatingScheduleCustomBackgroundPath, d.FloatingScheduleCustomBackgroundPath, StringComparison.Ordinal)
+            && string.Equals(s.FloatingScheduleCustomVideoPath, d.FloatingScheduleCustomVideoPath, StringComparison.Ordinal)
+            && s.FloatingScheduleBorderEnabled == d.FloatingScheduleBorderEnabled
+            && s.FloatingScheduleBorderWidth == d.FloatingScheduleBorderWidth
+            && s.FloatingScheduleBorderPreset == d.FloatingScheduleBorderPreset
+            && s.FloatingScheduleBorderColorEnabled == d.FloatingScheduleBorderColorEnabled
+            && s.FloatingScheduleBorderColor == d.FloatingScheduleBorderColor
+            && s.FloatingScheduleFontEnabled == d.FloatingScheduleFontEnabled
+            && string.Equals(s.FloatingScheduleTextFontFamily, d.FloatingScheduleTextFontFamily, StringComparison.Ordinal)
+            && s.FloatingScheduleFontWeightEnabled == d.FloatingScheduleFontWeightEnabled
+            && s.FloatingScheduleTextFontWeight == d.FloatingScheduleTextFontWeight
+            && s.FloatingScheduleTextColorEnabled == d.FloatingScheduleTextColorEnabled
+            && s.FloatingScheduleTextColor == d.FloatingScheduleTextColor
+            && s.FloatingScheduleSubjectColorEnabled == d.FloatingScheduleSubjectColorEnabled
+            && s.FloatingScheduleSubjectColorMap.Count == d.FloatingScheduleSubjectColorMap.Count
+            && s.FloatingScheduleSubjectColorMap.All(kv =>
+                d.FloatingScheduleSubjectColorMap.TryGetValue(kv.Key, out var v) && v == kv.Value)
+            && s.FloatingScheduleLayoutDirection == d.FloatingScheduleLayoutDirection
+            && s.FloatingScheduleZebraStriped == d.FloatingScheduleZebraStriped
+            && s.FloatingScheduleRowSpacingFactor == d.FloatingScheduleRowSpacingFactor
+            && s.FloatingScheduleColumnSpacingMode == d.FloatingScheduleColumnSpacingMode
+            && s.FloatingScheduleColumnSpacing == d.FloatingScheduleColumnSpacing
+            && s.FloatingScheduleMarginTop == d.FloatingScheduleMarginTop
+            && s.FloatingScheduleMarginBottom == d.FloatingScheduleMarginBottom
+            && s.FloatingScheduleMarginLeft == d.FloatingScheduleMarginLeft
+            && s.FloatingScheduleMarginRight == d.FloatingScheduleMarginRight
+            && s.FloatingScheduleTableColorEnabled == d.FloatingScheduleTableColorEnabled
+            && s.FloatingScheduleTableColor == d.FloatingScheduleTableColor
+            && s.FloatingScheduleAccentColorEnabled == d.FloatingScheduleAccentColorEnabled
+            && s.FloatingScheduleAccentColor == d.FloatingScheduleAccentColor
+            && s.FloatingScheduleSeparatorColorEnabled == d.FloatingScheduleSeparatorColorEnabled
+            && s.FloatingScheduleSeparatorColor == d.FloatingScheduleSeparatorColor
+            && s.FloatingScheduleSeparatorThickness == d.FloatingScheduleSeparatorThickness
+            && s.FloatingScheduleShowFps == d.FloatingScheduleShowFps;
+    }
+
+    /// <summary>构建一张预设卡片（参考宿主 ThemesSettingsPage 的卡片模板：封面图 UniformToFill + 底部渐变 + 标题；选中态右下角显示对号）。</summary>
+    static Control BuildPresetCard(string title, string avaresRelativePath, bool selected, Action onSelect)
+    {
+        const double cardWidth = 328;
+        const double cardHeight = 150;
+
+        var card = new Border
+        {
+            Width = cardWidth,
+            Height = cardHeight,
+            Margin = new Thickness(2),
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        card.Bind(Border.BackgroundProperty, card.GetResourceObservable("ControlFillColorSecondaryBrush"));
+        card.Bind(Border.BorderBrushProperty, card.GetResourceObservable("ControlElevationBorderBrush"));
+        card.PointerPressed += (_, e) =>
+        {
+            if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
+            onSelect();
+            e.Handled = true;
+        };
+
+        var root = new Grid { Background = Brushes.Transparent };
+
+        // 封面背景图：内嵌资源，与宿主卡片一致按 UniformToFill 铺满裁切
+        var imageHost = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            ClipToBounds = true,
+        };
+        using (var stream = Avalonia.Platform.AssetLoader.Open(
+                   new Uri($"avares://AdvancedTimeIsland/{avaresRelativePath}")))
+        {
+            imageHost.Child = new Image
+            {
+                Source = new Bitmap(stream),
+                Stretch = Stretch.UniformToFill,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+            };
+        }
+        root.Children.Add(imageHost);
+
+        // 底部渐变遮罩（宿主同款：顶部至 65% 透明，向底部过渡到 SolidBackgroundFillColorBaseBrush），保证标题可读
+        var fade = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            OpacityMask = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0, 0, RelativeUnit.Absolute),
+                EndPoint = new RelativePoint(0, cardHeight, RelativeUnit.Absolute),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 0),
+                    new GradientStop(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 0.65),
+                    new GradientStop(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF), 1.0),
+                }
+            }
+        };
+        fade.Bind(Border.BackgroundProperty, fade.GetResourceObservable("SolidBackgroundFillColorBaseBrush"));
+        root.Children.Add(fade);
+
+        // 左下角标题（宿主卡片同款：16px Medium）
+        var titleText = new TextBlock
+        {
+            Text = title,
+            FontSize = 16,
+            FontWeight = FontWeight.Medium,
+            Foreground = ThemeHelper.GetTextBrush(),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var textGrid = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(8),
+            RowDefinitions = RowDefinitions.Parse("Auto,Auto"),
+            ColumnDefinitions = ColumnDefinitions.Parse("Auto,*,Auto"),
+        };
+        Grid.SetRow(titleText, 0);
+        Grid.SetColumn(titleText, 1);
+        textGrid.Children.Add(titleText);
+        root.Children.Add(textGrid);
+
+        // 当前预设标记：右下角对号（强调色 Fluent 图标）
+        if (selected)
+        {
+            root.Children.Add(new TextBlock
+            {
+                Text = "\uE424",
+                FontFamily = ClassIsland.Core.AppBase.FluentIconsFontFamily,
+                FontSize = 18,
+                Foreground = ThemeHelper.GetLightBlueBrush(),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 10, 9),
+                IsHitTestVisible = false,
+            });
+        }
+
+        card.Child = root;
+        return card;
+    }
+
     Control BuildWindowPanel()
     {
         var p = NewExpander("窗口");
@@ -758,8 +940,12 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         _videoStatusText = new TextBlock { FontSize = 12, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, IsVisible = false };
         p.Items.Add(_videoStatusText);
         p.Items.Add(RowToggle("窗口边框", _s.FloatingScheduleBorderEnabled, v => _s.FloatingScheduleBorderEnabled = v));
-        p.Items.Add(RowCombo("边框样式", new[] { "画框", "黑板", "Windows 7", "Windows XP", "Windows 10", "Windows 11", "HarmonyOS" },
-            (int)_s.FloatingScheduleBorderPreset, i => _s.FloatingScheduleBorderPreset = (FloatingScheduleBorderPreset)i, out _));
+        p.Items.Add(RowSlider("边框宽度 (0.0~8.0px)", _s.FloatingScheduleBorderWidth, 0.0, 8.0, 0.2, v => _s.FloatingScheduleBorderWidth = v, out _));
+        // 「边框样式」当前无实际用途：禁用该项（保留设置值兼容旧配置，渲染改由「边框宽度」控制）。
+        var borderStyleRow = RowCombo("边框样式", new[] { "画框", "黑板", "Windows 7", "Windows XP", "Windows 10", "Windows 11", "HarmonyOS" },
+            (int)_s.FloatingScheduleBorderPreset, i => _s.FloatingScheduleBorderPreset = (FloatingScheduleBorderPreset)i, out _);
+        borderStyleRow.IsEnabled = false;
+        p.Items.Add(borderStyleRow);
         p.Items.Add(RowToggle("边框自定义颜色", _s.FloatingScheduleBorderColorEnabled, v => _s.FloatingScheduleBorderColorEnabled = v));
         p.Items.Add(RowColor("边框颜色", _s.FloatingScheduleBorderColor, v => _s.FloatingScheduleBorderColor = v));
         return p;
@@ -812,19 +998,19 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             var defColor = SubjectColorHelper.DefaultSubjectColors.TryGetValue(nm, out var d) ? d : 0xFF7A7A7A;
             var map = new Dictionary<string, uint>(_s.FloatingScheduleSubjectColorMap) { [nm] = defColor };
             _s.FloatingScheduleSubjectColorMap = map;
-            RebuildPreview(); SwitchPanel(1); PersistNow();
+            RebuildPreview(); SwitchPanel(2); PersistNow();
         };
         var addRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 2) };
         addRow.Children.Add(addName); addRow.Children.Add(addBtn);
         p.Items.Add(addRow);
         p.Items.Add(RowButton("从课表刷新学科", (_, _) => RefreshSubjects()));
-        p.Items.Add(RowButton("恢复学科默认色", (_, _) => { _s.FloatingScheduleSubjectColorMap = SubjectColorHelper.BuildDefaultSubjectColorMap(); RebuildPreview(); SwitchPanel(1); PersistNow(); }));
+        p.Items.Add(RowButton("恢复学科默认色", (_, _) => { _s.FloatingScheduleSubjectColorMap = SubjectColorHelper.BuildDefaultSubjectColorMap(); RebuildPreview(); SwitchPanel(2); PersistNow(); }));
         foreach (var kv in _s.FloatingScheduleSubjectColorMap)
         {
             var name = kv.Key;
             p.Items.Add(SubjectRow(name, kv.Value,
                 v => { var map = new Dictionary<string, uint>(_s.FloatingScheduleSubjectColorMap) { [name] = v }; _s.FloatingScheduleSubjectColorMap = map; },
-                () => { var map = new Dictionary<string, uint>(_s.FloatingScheduleSubjectColorMap); map.Remove(name); _s.FloatingScheduleSubjectColorMap = map; RebuildPreview(); SwitchPanel(1); PersistNow(); }));
+                () => { var map = new Dictionary<string, uint>(_s.FloatingScheduleSubjectColorMap); map.Remove(name); _s.FloatingScheduleSubjectColorMap = map; RebuildPreview(); SwitchPanel(2); PersistNow(); }));
         }
 #endif
         return p;
@@ -894,6 +1080,83 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
         return p;
     }
 
+    Control BuildOtherPanel()
+    {
+        var p = NewExpander("其他");
+        p.Items.Add(RowButton("恢复默认设置", ResetDefaultsButton_Click));
+        return p;
+    }
+
+    async void ResetDefaultsButton_Click(object? sender, RoutedEventArgs e)
+    {
+        var dialog = FluentAvaloniaCompatibilityHelper.CreateContentDialog();
+        FluentAvaloniaCompatibilityHelper.SetContentDialogProperty(dialog, "Title", "恢复默认设置");
+        FluentAvaloniaCompatibilityHelper.SetContentDialogProperty(dialog, "Content",
+            "将把高级外观中的所有设置（窗口、文本、表格、主题、调试）恢复为默认值，此操作不可撤销。是否继续？");
+        FluentAvaloniaCompatibilityHelper.SetContentDialogProperty(dialog, "PrimaryButtonText", "恢复默认");
+        FluentAvaloniaCompatibilityHelper.SetContentDialogProperty(dialog, "CloseButtonText", "取消");
+        FluentAvaloniaCompatibilityHelper.SetContentDialogProperty(dialog, "DefaultButton", FluentAvaloniaCompatibilityHelper.GetContentDialogButtonPrimary());
+        var result = await FluentAvaloniaCompatibilityHelper.ShowContentDialogAsync(dialog, this);
+        if (FluentAvaloniaCompatibilityHelper.IsContentDialogResultPrimary(result))
+            ResetAppearanceToDefaults();
+    }
+
+    /// <summary>把高级外观编辑器内的所有设置恢复为默认值（取全新 PluginSettings 的默认字段，逐项写回以触发热应用），并刷新界面与预览、立即落盘。</summary>
+    void ResetAppearanceToDefaults()
+    {
+        var d = new PluginSettings();
+        // 窗口
+        _s.FloatingScheduleMaterial = d.FloatingScheduleMaterial;
+        _s.FloatingScheduleJellyEnabled = d.FloatingScheduleJellyEnabled;
+        _s.FloatingScheduleGlowEnabled = d.FloatingScheduleGlowEnabled;
+        _s.FloatingScheduleCornerRadius = d.FloatingScheduleCornerRadius;
+        _s.FloatingScheduleMaterialIntensity = d.FloatingScheduleMaterialIntensity;
+        _s.FloatingScheduleGlassSampleRateHz = d.FloatingScheduleGlassSampleRateHz;
+        _s.FloatingScheduleGlassCapturePredictionFrames = d.FloatingScheduleGlassCapturePredictionFrames;
+        _s.FloatingScheduleGlassCaptureMode = d.FloatingScheduleGlassCaptureMode;
+        _s.FloatingScheduleGlassVSync = d.FloatingScheduleGlassVSync;
+        _s.FloatingScheduleCustomBackgroundPath = d.FloatingScheduleCustomBackgroundPath;
+        _s.FloatingScheduleCustomVideoPath = d.FloatingScheduleCustomVideoPath;
+        _s.FloatingScheduleBorderEnabled = d.FloatingScheduleBorderEnabled;
+        _s.FloatingScheduleBorderWidth = d.FloatingScheduleBorderWidth;
+        _s.FloatingScheduleBorderPreset = d.FloatingScheduleBorderPreset;
+        _s.FloatingScheduleBorderColorEnabled = d.FloatingScheduleBorderColorEnabled;
+        _s.FloatingScheduleBorderColor = d.FloatingScheduleBorderColor;
+        // 文本
+        _s.FloatingScheduleFontEnabled = d.FloatingScheduleFontEnabled;
+        _s.FloatingScheduleTextFontFamily = d.FloatingScheduleTextFontFamily;
+        _s.FloatingScheduleFontWeightEnabled = d.FloatingScheduleFontWeightEnabled;
+        _s.FloatingScheduleTextFontWeight = d.FloatingScheduleTextFontWeight;
+        _s.FloatingScheduleTextColorEnabled = d.FloatingScheduleTextColorEnabled;
+        _s.FloatingScheduleTextColor = d.FloatingScheduleTextColor;
+        _s.FloatingScheduleSubjectColorEnabled = d.FloatingScheduleSubjectColorEnabled;
+        _s.FloatingScheduleSubjectColorMap = new Dictionary<string, uint>(d.FloatingScheduleSubjectColorMap);
+        // 表格
+        _s.FloatingScheduleLayoutDirection = d.FloatingScheduleLayoutDirection;
+        _s.FloatingScheduleZebraStriped = d.FloatingScheduleZebraStriped;
+        _s.FloatingScheduleRowSpacingFactor = d.FloatingScheduleRowSpacingFactor;
+        _s.FloatingScheduleColumnSpacingMode = d.FloatingScheduleColumnSpacingMode;
+        _s.FloatingScheduleColumnSpacing = d.FloatingScheduleColumnSpacing;
+        _s.FloatingScheduleMarginTop = d.FloatingScheduleMarginTop;
+        _s.FloatingScheduleMarginBottom = d.FloatingScheduleMarginBottom;
+        _s.FloatingScheduleMarginLeft = d.FloatingScheduleMarginLeft;
+        _s.FloatingScheduleMarginRight = d.FloatingScheduleMarginRight;
+        // 主题
+        _s.FloatingScheduleTableColorEnabled = d.FloatingScheduleTableColorEnabled;
+        _s.FloatingScheduleTableColor = d.FloatingScheduleTableColor;
+        _s.FloatingScheduleAccentColorEnabled = d.FloatingScheduleAccentColorEnabled;
+        _s.FloatingScheduleAccentColor = d.FloatingScheduleAccentColor;
+        _s.FloatingScheduleSeparatorColorEnabled = d.FloatingScheduleSeparatorColorEnabled;
+        _s.FloatingScheduleSeparatorColor = d.FloatingScheduleSeparatorColor;
+        _s.FloatingScheduleSeparatorThickness = d.FloatingScheduleSeparatorThickness;
+        // 调试
+        _s.FloatingScheduleShowFps = d.FloatingScheduleShowFps;
+
+        SwitchPanel(_selectedPanelIndex);
+        RebuildPreview();
+        PersistNow();
+    }
+
     void RefreshSubjects()
     {
         // FA2：用官方默认学科色表补充缺失科目（色表复制自 ClassIsland 默认档案 default-subjects.json）。
@@ -905,7 +1168,7 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
                 if (!map.ContainsKey(kv.Key)) map[kv.Key] = kv.Value;
             }
             _s.FloatingScheduleSubjectColorMap = map;
-            SwitchPanel(1); PersistNow();
+            SwitchPanel(2); PersistNow();
         }
         catch { }
     }
@@ -992,7 +1255,9 @@ public sealed class FloatingScheduleAdvancedAppearanceWindow : Window
             contentPadding: new Thickness(_s.FloatingScheduleMarginLeft, _s.FloatingScheduleMarginTop, _s.FloatingScheduleMarginRight, _s.FloatingScheduleMarginBottom),
             backdropLayer: _previewBackdropLayer, backdropIsRefracted: mat == 3,
             videoPath: _s.FloatingScheduleCustomVideoPath);
-        FloatScheduleMaterialApplier.ApplyBorder(_previewCard, _s.FloatingScheduleBorderEnabled && mat != 3 && mat != 4, (int)_s.FloatingScheduleBorderPreset, _s.FloatingScheduleBorderColorEnabled, _s.FloatingScheduleBorderColor);
+        bool previewDarkTheme = _s.FloatingScheduleThemeMode == FloatingScheduleThemeMode.Dark
+            || (_s.FloatingScheduleThemeMode != FloatingScheduleThemeMode.Light && ThemeHelper.IsDarkTheme());
+        FloatScheduleMaterialApplier.ApplyBorder(_previewCard, mat, _s.FloatingScheduleBorderEnabled, _s.FloatingScheduleBorderWidth, _s.FloatingScheduleBorderColorEnabled, _s.FloatingScheduleBorderColor, previewDarkTheme);
         _previewCard.MaxWidth = 360;
         _previewCard.HorizontalAlignment = HorizontalAlignment.Left;
         _previewCard.VerticalAlignment = VerticalAlignment.Top;

@@ -502,24 +502,19 @@ public static class FloatScheduleMaterialApplier
         return grid;
     }
 
+    /// <summary>该材质是否允许应用自定义装饰边框：液态玻璃(3)自带亚克力式高光描边、古卷(4)自带竹简边框，均强制不生效。</summary>
+    public static bool SupportsCustomBorder(int material) => material != 3 && material != 4;
+
     /// <summary>
-    /// 装饰边框：按预设设定卡片 BorderBrush/BorderThickness（自定义色优先，否则预设主色）。
+    /// 装饰边框：按「边框宽度」设定卡片 BorderThickness（px）；「边框自定义颜色」开启时用自定义色，
+    /// 关闭时沿用 2.0.4.1 旧版默认（主题分隔线色：深色 #555555 / 浅色 #CCCCCC，见旧版 ThemeHelper.GetSeparatorBrush）。
+    /// 「边框样式」预设已停用，不再参与宽度/颜色计算；液态玻璃/古卷下始终不生效（内部材质高光描边由 BuildLiquidGlass 保留）。
     /// </summary>
-    public static void ApplyBorder(Border card, bool enabled, int preset, bool colorEnabled, uint color)
+    public static void ApplyBorder(Border card, int material, bool enabled, double width, bool colorEnabled, uint color, bool darkTheme)
     {
-        if (!enabled) { card.BorderThickness = new Thickness(0); return; }
-        var (thickness, defaultColor) = preset switch
-        {
-            0 => (8.0, Color.FromRgb(0xB8, 0x86, 0x0B)),   // 画框 暖金
-            1 => (10.0, Color.FromRgb(0x6B, 0x4A, 0x2B)),  // 黑板 木框
-            2 => (6.0, Color.FromRgb(0xBF, 0xE0, 0xFF)),   // Win7 玻璃蓝白
-            3 => (6.0, Color.FromRgb(0x0A, 0x5A, 0xC0)),   // XP 蓝
-            4 => (1.0, Color.FromRgb(0x88, 0x88, 0x88)),   // Win10 冷灰
-            5 => (1.0, Color.FromArgb(0xAA, 0x9A, 0x9A, 0x9A)), // Win11 半透明细
-            6 => (1.5, Color.FromRgb(0xD0, 0xD0, 0xD0)),   // HarmonyOS 细
-            _ => (4.0, Color.FromRgb(0xB8, 0x86, 0x0B)),
-        };
-        card.BorderThickness = new Thickness(thickness);
+        if (!enabled || !SupportsCustomBorder(material)) { card.BorderThickness = new Thickness(0); return; }
+        card.BorderThickness = new Thickness(Math.Clamp(width, 0.0, 8.0));
+        var defaultColor = darkTheme ? Color.FromRgb(0x55, 0x55, 0x55) : Color.FromRgb(0xCC, 0xCC, 0xCC);
         card.BorderBrush = new SolidColorBrush(colorEnabled ? FloatScheduleRenderer.FromArgb(color) : defaultColor);
     }
 

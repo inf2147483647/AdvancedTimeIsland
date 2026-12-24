@@ -65,6 +65,16 @@
             <Private>true</Private>
             <CopyLocal>true</CopyLocal>
         </Reference>
+        <!-- DutyIsland 值日表插件公共接口（0.2.3.0，net8.0；与宿主实际安装的 lrs2187.duty 插件所用 DLL 同版本）。
+             仅由 Services/DutyIslandBridgeService 适配层引用；manifest.yml 已声明可选依赖 lrs2187.duty，
+             宿主 PluginLoadContext 会把该程序集委托给 DutyIsland 自己的加载上下文，保证类型标识一致
+             （IAppHost.TryGetService<IDutyPlanService>() 才能命中宿主注册的实现）。
+             未安装 DutyIsland 时适配层静默跳过，不影响其余功能。 -->
+        <Reference Include="DutyIsland.Interface">
+            <HintPath>DutyIsland.Interface.dll</HintPath>
+            <Private>true</Private>
+            <CopyLocal>true</CopyLocal>
+        </Reference>
     </ItemGroup>
 
     <ItemGroup>
@@ -101,6 +111,7 @@
 
     <ItemGroup>
       <AvaloniaResource Include="Assets\hanfupage\**\*" />
+      <AvaloniaResource Include="Assets\AppearancePresets\**\*" />
     </ItemGroup>
 
     <ItemGroup>

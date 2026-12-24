@@ -588,6 +588,10 @@ public class Plugin : PluginBase
         // 启动自检：插件包目标 FA 大版本必须与宿主一致，否则提示用户换包（详见 HostCompatibilityWarning）
         VerifyHostCompatibility();
 
+        // 预取「反馈问题」页 GitHub / GitCode 的 Issue 数量徽章：初始化即请求一次，之后每 5 分钟刷新，
+        // 进入页面时直接使用缓存位图，避免临时请求带来的延迟与重复请求。
+        IssueBadgeHelper.Start();
+
         // 加载已保存的设置
         LoadSettings();
 
@@ -620,6 +624,9 @@ public class Plugin : PluginBase
         services.AddSingleton<SharedRenderClockService>();
         services.AddSingleton<SemesterStartService>();
         services.AddSingleton<AttendanceCalendarService>();
+        // DutyIsland 值日表公共接口适配层（可选依赖 lrs2187.duty）：只做读取/事件转发，未安装时静默降级。
+        services.AddSingleton<Services.DutyIslandBridgeService>();
+        services.AddHostedService(sp => sp.GetRequiredService<Services.DutyIslandBridgeService>());
         // 「仅计在校时长」倒计时的逐日课表窗口缓存（多组件共享一份，避免重复扫描课表）
         services.AddSingleton<InSchoolCountdownCalculator>();
         services.AddNotificationProvider<CountdownNotificationProvider>();

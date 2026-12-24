@@ -1,7 +1,22 @@
 ## [2.0.7.3]
 
+### 新增
+- **新增 DutyIsland 值日表公共接口适配服务层（`Services/DutyIslandBridgeService.cs`，仅服务层，暂未改界面/自动化）**：引用 `DutyIsland.Interface`（0.2.3.0，随包分发，`manifest.yml` 新增可选依赖 `lrs2187.duty`），宿主启动后通过 `IAppHost.TryGetService<IDutyPlanService>()` 接入同进程的 DutyIsland 值日表服务（未安装/未启用时静默跳过，不阻塞启动，并在启动阶段做有限次重试）。对外提供与 DutyIsland 类型解耦的不可变快照与事件：`IsAvailable`、`CurrentPlan`（值日表名/模板名/任务与值日生列表）、`GetProfileSnapshot()`（值日表/模板/执行者/轮换设置）、`TryRefreshPlan()`、`GetWorkersContent(jobGuid, connector)`，以及 `AvailabilityChanged`、`CurrentPlanChanged`（把 DutyIsland 约 200ms 一次的高频刷新按内容签名去重，仅在切换值日表或任务/值日生内容变化时触发）、`AutoNotification`（按 `%j`/`%n` 渲染后的自动提醒标题与正文）。
+- **悬浮窗高级设置左侧导航新增「预设」标签页**：排在导航第一位并默认选中，内含 1 张「默认」预设卡片：卡片样式参考宿主「主题」页（328×150 封面图 + 底部渐变遮罩 + 左下角标题），封面使用内嵌图片资源 `Assets/AppearancePresets/default.jpg`（AvaloniaResource 随程序集打包）。点击卡片即应用该预设；当前预设的卡片右下角显示对号（按当前设置与该预设是否一致判定）。当悬浮窗当前层级非置顶时，切换预设会临时置顶 3 秒后恢复原层级（不修改层级设置；临时置顶期间在设置里更改层级会立即取消临时置顶并按新层级生效，3 秒后不会回滚）。
+- **悬浮窗高级设置左侧导航新增「其他」标签页**：排在导航最后一位，内含「恢复默认设置」按钮，点击后弹出模态确认对话框，确认后将高级外观的窗口/文本/表格/主题/调试设置恢复为默认值并即时生效、立即保存。
+- **高级外观「窗口」：新增「边框宽度」选项并停用「边框样式」**：在「边框样式」上方加入滑块+输入框（0.0~8.0px，步长 0.2，默认 **1**，对齐 2.0.4.1 旧版悬浮窗容器的 `BorderThickness = 1`）；实际控制内置悬浮窗、预览与独立子进程的边框粗细，不再依赖边框样式预设；「边框样式」下拉框置灰禁用。关闭「边框自定义颜色」时的默认边框色改为沿用 2.0.4.1 旧版默认（主题分隔线色：深色 `#555555` / 浅色 `#CCCCCC`，随主题自适应）。处于液态玻璃（及古卷）材质时自定义边框强制不生效，液态玻璃自带的亚克力式边缘高光/镜面 rim 边框保持不变。
+- **「反馈问题」页 GitHub / GitCode 提交按钮文本后内嵌 Issue 数量徽章（仅 Avalonia 版）**：按钮内容改为文字 + shields.io 位图徽章 —— GitHub 为 `Issues | N open`（`style=flat&logo=github&label=Issues`）；GitCode 为同风格的 `GitCode | N open`（flat + 白色 GitCode logo + 品牌色 `#fc5531`，先请求 GitCode 开放 API 取未关闭 issue 数，再拼 shields.io 静态徽章）。徽章由 `IssueBadgeHelper` 在插件初始化时即后台预取、之后每 5 分钟重新请求，进入页面直接使用缓存位图、不再临时等待；页面打开期间刷新到新位图会即时更新显示；请求或解码失败时保留上次成功的位图不覆盖（首次失败则隐藏图片、按钮保持纯文字可用）。因 Avalonia 位图不支持 SVG，请求时使用 shields.io 的 `.png` 位图输出。WPF 版按维护约定未改动。
+
+### 更改
+- **移除「反馈问题」页底部的「当前开发节奏以 UI/UX 优化为主…」公告 InfoBar（仅 Avalonia 版）**：两个提交入口下方不再显示该提示条。WPF 版按维护约定未改动。
+
 ### 优化
 - **优化汉服 Markdown 资源包下载逻辑**：只有 EnableExperimentalFeatures（插件实验性功能） 、 EnableHanfuGuide（启用汉服页面） 、IsDebugOptionsEnabled(宿主的调试选项) 三者同时开启时，才启动汉服 Markdown 热更新
+
+### 修复
+- **进程退出消散助手在高 DPI 缩放下画面放大到左上角一块**：
+  宿主退出时助手进程（`--dissolve-snapshot`）会把快照写进 `WriteableBitmap` 再用 Avalonia `Image` 控件显示，而 `Image` 内部在高 DPI 下走两参数 `DrawImage(image, destRect)`，Skia 把 DIP 尺寸当像素源矩形，只取快照左上角 1/scale 区域拉伸铺满（150% 时只显示左上 2/3 且放大 1.5 倍），随后 `TryStart` 二次截屏又把这个错误画面固化进消散遮罩。现在改为自绘 `SnapshotImageView`（`Render` 中显式传像素源矩形 `new Rect(0,0,PixelSize.Width,PixelSize.Height)` → DIP 目标矩形），助手进程重截与原始导出快照逐区一致。
+- **关闭「防截图」后悬浮窗仍然截不到（看起来像防截图被强制开启）**：材质从液态玻璃切回半透明后，液态玻璃背景采样的 120Hz 节拍器没有任何停止路径，每一拍仍会 `EnsureCaptureExclusion` 把窗口重新设回 `WDA_EXCLUDEFROMCAPTURE`（只有每 5s 全量刷新那一下归还约 60ms），于是用户没开防截图，悬浮窗也几乎无法被截图 / 录屏捕获。现在新增 `StopGlassTimerAv` / `StopGlassTimer`：材质切离液态玻璃、窗口销毁（关闭总开关、切换独立进程、重建窗口）时停止并释放节拍器、归还捕获排除；采样入口增加材质守卫（非液态玻璃直接跳过并归还排除）；`ApplyPreventCapture` 的“让位采样”早退条件限定为材质=液态玻璃；独立进程窗口同步修复（并在收到材质=液态玻璃的设置时补启动节拍器）。
 
 ## [2.0.7.2]
 
