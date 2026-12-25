@@ -8,14 +8,20 @@
 // 只读它会得到清零的透明黑——不能用）；这里把 TextBlock 拆成逐字 Run，利用 TextLayout 拿到每个字的
 // 实际包围盒 → 取该字区域的平均背景色
 // （叠加当前行高亮 / 间色底 / 课间底色）→ 按 WCAG 相对亮度选择对比度更高的黑字或白字。
+// 【颜色过渡】首次落色直接切（避免 5s 整表重建时每个新 TextBlock 都闪一次过渡）；之后黑↔白翻转
+//   或回退主题原色，都在 250ms 内按 smoothstep 平滑过渡（中途再次翻转则从当前显示色重新起算）。
+//   过渡不写 Run.Foreground（会触发 TextBlock 整块重排，见下方 Avalonia 12 量算坑），而是改每个 Run
+//   自己持有的可变 SolidColorBrush.Color 再 TextBlock.InvalidateVisual()——只重绘不重排。
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
+using Avalonia.Threading;
 
 namespace AdvancedTimeIsland.Shared.FloatingSchedule;
 
@@ -26,6 +32,11 @@ public sealed class FloatScheduleAdaptiveText
     // L 高于它 → 背景偏浅，黑字对比度更高；低于它 → 背景偏深，白字对比度更高。
     const double BlackTextLuminanceThreshold = 0.1791;
 
+    /// <summary>文字颜色变化（黑↔白 / 回退主题色）的过渡时长（毫秒）。</summary>
+    public const double ColorTransitionMs = 250.0;
+    // 过渡节拍：约 60fps（Windows 上 DispatcherTimer 粒度约 15.6ms，设 15ms 让它每拍都对齐下一拍）。
+    const double TransitionFrameMs = 15.0;
+
     readonly TextBlock _block;
     readonly IBrush? _fallbackBrush;
     readonly uint _overlayArgb;
@@ -34,7 +45,18 @@ public sealed class FloatScheduleAdaptiveText
     readonly List<Run> _runs = new();
     readonly List<int> _runStarts = new();
     readonly List<int> _runLengths = new();
-    byte[] _state = Array.Empty<byte>();   // 0=回退色 1=黑 2=白
+    byte[] _state = Array.Empty<byte>();                 // 目标态：0=回退色 1=黑 2=白
+    SolidColorBrush[] _runBrushes = Array.Empty<SolidColorBrush>(); // 每个 Run 独立可变画刷
+    Color[] _fromColor = Array.Empty<Color>();           // 本次过渡起点色
+    Color[] _toColor = Array.Empty<Color>();             // 本次过渡目标色
+    Color[] _curColor = Array.Empty<Color>();            // 当前正在显示的颜色
+    double[] _animStartMs = Array.Empty<double>();       // <0 = 无过渡；否则为本次过渡起始时钟（ms）
+    bool[] _settled = Array.Empty<bool>();               // 是否已落过色（首次落色直接切，不播过渡）
+
+    // ===== 过渡动画驱动（UI 线程；全进程共用一个节拍器，有过渡才跑，全部收敛即停）=====
+    static readonly List<FloatScheduleAdaptiveText> _animating = new();
+    static DispatcherTimer? _transitionTimer;
+    static readonly long _clockOrigin = Stopwatch.GetTimestamp();
 
     // 几何缓存：TextLayout 引用或控件尺寸变化时重建（整表重建 / 字号 / 字重 / 文本变化）
     TextLayout? _cachedLayout;
@@ -73,15 +95,34 @@ public sealed class FloatScheduleAdaptiveText
         {
             var s = e.GetTextElement();
             if (string.IsNullOrEmpty(s)) continue;
-            var run = new Run(s) { Foreground = fallbackBrush };
+            var run = new Run(s);
             inlines.Add(run);
             item._runs.Add(run);
             item._runStarts.Add(idx);
             item._runLengths.Add(s.Length);
             idx += s.Length;
         }
-        item._state = new byte[item._runs.Count];
-        if (item._runs.Count > 0) refs.AdaptiveTexts.Add(item);
+        int n = item._runs.Count;
+        item._state = new byte[n];
+        item._runBrushes = new SolidColorBrush[n];
+        item._fromColor = new Color[n];
+        item._toColor = new Color[n];
+        item._curColor = new Color[n];
+        item._animStartMs = new double[n];
+        item._settled = new bool[n];
+        // 回退色（主题文字色）取纯色画刷的 Color；渲染器传进来的 textFg / subFg 都是 SolidColorBrush
+        Color initial = fallbackBrush is ISolidColorBrush fsb ? fsb.Color
+            : block.Foreground is ISolidColorBrush bsb ? bsb.Color
+            : Colors.White;
+        for (int i = 0; i < n; i++)
+        {
+            var brush = new SolidColorBrush(initial);
+            item._runBrushes[i] = brush;
+            item._fromColor[i] = item._toColor[i] = item._curColor[i] = initial;
+            item._animStartMs[i] = -1;
+            item._runs[i].Foreground = brush;
+        }
+        if (n > 0) refs.AdaptiveTexts.Add(item);
     }
 
     /// <summary>对一组自适应文本按当前玻璃背景刷新颜色（UI 线程；背景提交、布局完成后调用）。</summary>
@@ -90,6 +131,9 @@ public sealed class FloatScheduleAdaptiveText
         if (items == null || items.Count == 0 || card == null) return;
         for (int i = 0; i < items.Count; i++) items[i].Refresh(glass, card);
     }
+
+    /// <summary>单调毫秒时钟（过渡计时用；测试可直接用 Step 注入时间）。</summary>
+    internal static double NowMs() => (Stopwatch.GetTimestamp() - _clockOrigin) * 1000.0 / Stopwatch.Frequency;
 
     /// <summary>按当前玻璃背景色格刷新这一条文本的逐字颜色；没有背景数据时恢复主题回退色。</summary>
     public void Refresh(FloatScheduleGlassBackdrop? glass, Visual card)
@@ -105,6 +149,7 @@ public sealed class FloatScheduleAdaptiveText
         // 若在布局 pass 跑完之前直接读 TextBlock.TextLayout，getter 会现场建出一个宽度塌成 0 的坏布局并缓存，
         // 随后的布局 pass 按它量出 0 宽 → 整块文字宽度变 0（表现为反色后文字消失/错位）。
         // 所以量算未就绪时先跳过，等这次被标记的布局 pass 跑完，由 LayoutUpdated 钩子再调 Refresh（那时 TextLayout 已正确重建）。
+        // （颜色过渡期间不再改 Run.Foreground，只改画刷 Color + InvalidateVisual，不会反复把量算打脏。）
         if (!_block.IsMeasureValid || !_block.IsArrangeValid) return;
         var layout = _block.TextLayout;
         var blockSize = _block.Bounds.Size;
@@ -142,26 +187,126 @@ public sealed class FloatScheduleAdaptiveText
             }
 
             bool white = RelativeLuminance(r, g, b) < BlackTextLuminanceThreshold;
-            ApplyRunState(i, white ? (byte)2 : (byte)1, white);
+            ApplyRunState(i, white ? (byte)2 : (byte)1, white ? Colors.White : Colors.Black);
         }
     }
 
     void RestoreFallback()
     {
         if (_fallbackBrush == null) return;
+        if (_fallbackBrush is not ISolidColorBrush fb)
+        {
+            // 非纯色回退画刷（渐变等）无法逐通道插值：直接切回原画刷，下次自动落色再直接切
+            for (int i = 0; i < _runs.Count; i++)
+            {
+                if (_state[i] == 0) continue;
+                _state[i] = 0;
+                _animStartMs[i] = -1;
+                _settled[i] = false;
+                _runs[i].Foreground = _fallbackBrush;
+            }
+            _animating.Remove(this);
+            return;
+        }
         for (int i = 0; i < _runs.Count; i++)
         {
             if (_state[i] == 0) continue;
-            _runs[i].Foreground = _fallbackBrush;
-            _state[i] = 0;
+            ChangeColor(i, 0, fb.Color, animate: true);
         }
     }
 
-    void ApplyRunState(int i, byte want, bool white)
+    void ApplyRunState(int i, byte want, Color target)
     {
         if (_state[i] == want) return;
-        _runs[i].Foreground = white ? Brushes.White : Brushes.Black;
+        ChangeColor(i, want, target, animate: true);
+    }
+
+    /// <summary>
+    /// 把第 i 个字的目标色切到 <paramref name="want"/>：首次落色直接切（整表 5s 重建时不闪过渡）；
+    /// 之后颜色变化在 <see cref="ColorTransitionMs"/> 内平滑过渡；过渡中途再次翻转则从当前显示色重新起算。
+    /// </summary>
+    void ChangeColor(int i, byte want, Color target, bool animate)
+    {
         _state[i] = want;
+        if (!animate || !_settled[i] || _curColor[i] == target)
+        {
+            _animStartMs[i] = -1;
+            _curColor[i] = _fromColor[i] = _toColor[i] = target;
+            _settled[i] = true;
+            var brush = _runBrushes[i];
+            brush.Color = target;
+            if (!ReferenceEquals(_runs[i].Foreground, brush)) _runs[i].Foreground = brush;
+            return;
+        }
+        _fromColor[i] = _curColor[i];
+        _toColor[i] = target;
+        _animStartMs[i] = NowMs();
+        EnsureAnimating(this);
+    }
+
+    /// <summary>
+    /// 【UI 线程】把颜色过渡推进到单调时钟 <paramref name="nowMs"/>；返回是否仍有未完成的过渡。
+    /// 只改可变画刷的 Color 并触发 TextBlock 重绘（InvalidateVisual），不改 Run.Foreground → 不触发布局重排。
+    /// </summary>
+    internal bool Step(double nowMs)
+    {
+        bool dirty = false, active = false;
+        for (int i = 0; i < _runs.Count; i++)
+        {
+            double start = _animStartMs[i];
+            if (start < 0) continue;
+            double raw = (nowMs - start) / ColorTransitionMs;
+            if (double.IsNaN(raw) || raw >= 1.0)
+            {
+                _animStartMs[i] = -1;
+                if (_curColor[i] != _toColor[i])
+                {
+                    _curColor[i] = _toColor[i];
+                    _runBrushes[i].Color = _toColor[i];
+                    dirty = true;
+                }
+                continue;
+            }
+            active = true;
+            if (raw < 0) raw = 0;
+            double t = raw * raw * (3.0 - 2.0 * raw);   // smoothstep：缓入缓出
+            var c = LerpColor(_fromColor[i], _toColor[i], t);
+            if (c == _curColor[i]) continue;
+            _curColor[i] = c;
+            _runBrushes[i].Color = c;
+            dirty = true;
+        }
+        if (dirty) _block.InvalidateVisual();
+        return active;
+    }
+
+    static Color LerpColor(Color a, Color b, double t)
+    {
+        static byte Mix(byte x, byte y, double k) => (byte)Math.Round(x + (y - x) * k);
+        return Color.FromArgb(Mix(a.A, b.A, t), Mix(a.R, b.R, t), Mix(a.G, b.G, t), Mix(a.B, b.B, t));
+    }
+
+    static void EnsureAnimating(FloatScheduleAdaptiveText item)
+    {
+        if (!_animating.Contains(item)) _animating.Add(item);
+        if (_transitionTimer == null)
+        {
+            _transitionTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(TransitionFrameMs), DispatcherPriority.Render,
+                (_, _) => OnTransitionTick());
+        }
+        if (!_transitionTimer.IsEnabled) _transitionTimer.Start();
+    }
+
+    static void OnTransitionTick()
+    {
+        double now = NowMs();
+        for (int i = _animating.Count - 1; i >= 0; i--)
+        {
+            var item = _animating[i];
+            if (TopLevel.GetTopLevel(item._block) == null || !item.Step(now))
+                _animating.RemoveAt(i);
+        }
+        if (_animating.Count == 0) _transitionTimer?.Stop();   // 全部收敛即停，避免空转占 CPU
     }
 
     /// <summary>从 TextLayout 提取每个 Run（单字）在 TextBlock 内的包围盒（DIP，含行偏移）。</summary>
