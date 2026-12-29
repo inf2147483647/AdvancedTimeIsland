@@ -10,3 +10,6 @@ riderModule.iml
 # 配置持久化反射测试工具（本地开发用，不随插件分发、不入库）
 /Tools/
 /cipx/*.iso
+/cipx/*.cipx
+/cipx/*.cipx.zip
+/cipx/*.zip
