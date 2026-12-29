@@ -161,6 +161,9 @@ internal static class SaiBlockRegistrar
             Add("advancedtimeisland.festival", "当前节日是", "\uE8ED", typeof(FestivalRuleSettings));
         }
 
+        // ========== AB 周 ==========
+        Add("advancedtimeisland.ab_week", "AB 周", "\uE362", typeof(ABWeekRuleSettings));
+
         return new RegisterData
         {
             Actions = actions,
@@ -488,5 +491,6 @@ internal static class SaiBlockRegistrar
         ["EndTargetTime"] = "结束时间",
         ["DaysFromEnd"] = "距月末天数",
         ["Enabled"] = "开启",
+        ["ExpectAWeek"] = "判断当前为A单周(奇数组)",
     };
 }

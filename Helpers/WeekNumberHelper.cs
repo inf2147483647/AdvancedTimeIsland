@@ -119,4 +119,25 @@ public static class WeekNumberHelper
         var days = (date.Date - semesterStartDate.Date).Days;
         return days < 0 ? 0 : (days / 7) + 1;
     }
+
+    /// <summary>
+    /// 按「学期开始日为第 1 周第 1 天」的周次体系，判断指定日期处于 A 单周还是 B 双周。
+    /// </summary>
+    /// <remarks>
+    /// A 单周固定为奇数组（第 1、3、5… 周），B 双周为偶数组（第 2、4、6… 周）。
+    /// 早于学期开始日时返回 false（此时不处于任何一周）。
+    /// </remarks>
+    /// <param name="date">目标日期。</param>
+    /// <param name="semesterStartDate">学期开始日。</param>
+    /// <param name="weekNumber">输出：学期周数（1 为开始，0 表示早于学期开始日）。</param>
+    /// <param name="isAWeek">输出：true 为 A 单周（奇数组），false 为 B 双周（偶数组）。</param>
+    /// <returns>日期不早于学期开始日返回 true，否则返回 false。</returns>
+    public static bool TryGetABWeek(
+        DateTime date, DateTime semesterStartDate,
+        out int weekNumber, out bool isAWeek)
+    {
+        weekNumber = GetSemesterWeekNumber(date, semesterStartDate);
+        isAWeek = weekNumber > 0 && weekNumber % 2 == 1; // 奇数组为 A 周
+        return weekNumber > 0;
+    }
 }

@@ -30,10 +30,11 @@ internal class FloatScheduleApp : Application
     {
         if (ApplicationLifetime is ClassicDesktopStyleApplicationLifetime desktop)
         {
-            // 【进程退出消散助手】一次性模式：在原位显示宿主卡片快照并播完粒子消散后退出
-            if (!string.IsNullOrEmpty(Program.SnapshotDir))
+            // 【进程退出效果助手】一次性模式：在原位显示宿主卡片快照播完粒子消散（--dissolve-snapshot），
+//   和/或独立播放退出烟花（--fireworks-exit）；两者相互独立，全部播完后退出
+            if (!string.IsNullOrEmpty(Program.SnapshotDir) || !string.IsNullOrEmpty(Program.FireworksExit))
             {
-                var snap = new DissolveSnapshotWindow(Program.SnapshotDir);
+                var snap = new DissolveSnapshotWindow(Program.SnapshotDir, Program.FireworksExit);
                 desktop.MainWindow = snap;
                 snap.Show();
                 base.OnFrameworkInitializationCompleted();

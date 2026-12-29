@@ -180,6 +180,7 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
     private FloatScheduleWindowSettings? _cachedSettings;
     private FloatScheduleRenderModel? _cachedModel;
     private bool _cachedVisible = true;
+    private bool _fireworksAllowed = true;   // 仅非上课时段才播放退出烟花（由 FloatingScheduleService 同步）
 
     // 失败判定/限频重启：3 次/30s
     private readonly Queue<long> _startTicks = new();
@@ -331,8 +332,10 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
         _stopRequested = true;
         try
         {
+            bool allowed;
+            lock (_stateLock) allowed = _fireworksAllowed;
             WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown,
-                new FloatScheduleShutdownPayload { Dissolve = true }));
+                new FloatScheduleShutdownPayload { Dissolve = true, FireworksAllowed = allowed }));
         }
         catch { }
     }
@@ -476,9 +479,9 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
                 // 【Issue #21】冻结前强制恢复可见：宿主退出时主界面先关闭，FollowHost 隐藏规则可能刚把
                 //   Visible(false) 发给子进程；若就这么关管道，游离窗会永久隐藏且托盘无法恢复。
                 //   强制写一次可见并同步缓存，保证子进程没收到断开前的隐藏指令。
-                lock (_stateLock) _cachedVisible = true;
+                lock (_stateLock) { _cachedVisible = true; _cachedFireworksAllowed = _fireworksAllowed; }
                 WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible,
-                    new FloatScheduleVisiblePayload { Visible = true }));
+                    new FloatScheduleVisiblePayload { Visible = true, FireworksAllowed = _fireworksAllowed }));
                 ClosePipe();
                 SetStatus(ChildStatus.Frozen);
             }
@@ -536,12 +539,40 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
 
     public void SendVisible(bool visible, bool dissolveOnHide = false)
     {
-        bool changed;
-        lock (_stateLock) { changed = _cachedVisible != visible; _cachedVisible = visible; }
+        bool changed, allowed;
+        lock (_stateLock)
+        {
+            allowed = _fireworksAllowed;
+            changed = _cachedVisible != visible || _cachedFireworksAllowed != allowed;
+            _cachedVisible = visible;
+            _cachedFireworksAllowed = allowed;
+        }
         if (changed)
             WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible,
-                new FloatScheduleVisiblePayload { Visible = visible, DissolveOnHide = !visible && dissolveOnHide }));
+                new FloatScheduleVisiblePayload
+                {
+                    Visible = visible,
+                    DissolveOnHide = !visible && dissolveOnHide,
+                    FireworksAllowed = allowed,
+                }));
     }
+
+    /// <summary>同步「仅非上课时段才播放退出烟花」门控；状态变化时立即补发一次 Visible 让子进程更新。</summary>
+    public void SetFireworksAllowed(bool allowed)
+    {
+        bool changed, visible;
+        lock (_stateLock)
+        {
+            changed = _fireworksAllowed != allowed;
+            _fireworksAllowed = allowed;
+            if (changed) _cachedFireworksAllowed = allowed;
+            visible = _cachedVisible;
+        }
+        if (changed)
+            SendVisible(visible);
+    }
+
+    private bool _cachedFireworksAllowed = true;
 
     public void SendProgress(double classRatio, double breakRatio)
     {
@@ -1023,8 +1054,14 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
         _stopRequested = kill;
         if (_pipeConnected)
         {
-            try { WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown,
-                new FloatScheduleShutdownPayload { Dissolve = dissolveBeforeExit })); } catch { }
+            try
+            {
+                bool allowed;
+                lock (_stateLock) allowed = _fireworksAllowed;
+                WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Shutdown,
+                    new FloatScheduleShutdownPayload { Dissolve = dissolveBeforeExit, FireworksAllowed = allowed }));
+            }
+            catch { }
             // 给子进程 1.5s 优雅退出窗口；宿主进程退出要让子进程播完粒子消散（最长约 3.0s）→ 放宽到 4.2s；
             //   「退出至内置悬浮窗」子进程自己在退出前播消散 → 由调用方传 graceMs（约 4.4s）
             var wait = graceMs ?? (dissolveBeforeExit ? 4200 : 1500);
@@ -1292,12 +1329,13 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
                 try { await _packagedStampTask.ConfigureAwait(false); } catch { }
                 FloatScheduleWindowSettings? settings;
                 FloatScheduleRenderModel? model;
-                bool visible;
+                bool visible, fireworksAllowed;
                 lock (_stateLock)
                 {
                     settings = _cachedSettings;
                     model = _cachedModel;
                     visible = _cachedVisible;
+                    fireworksAllowed = _fireworksAllowed;
                     // 快照可能在指纹算完前就已生成（启动时先缓存设置），发送前用最新指纹补齐。
                     if (settings != null && !string.IsNullOrEmpty(ChildExeStamp))
                         settings.ExeStamp = ChildExeStamp;
@@ -1308,7 +1346,7 @@ public class FloatScheduleHostProcessService : IHostedService, IDisposable
                 //  子进程自身状态与插件缓存可能不同步 —— 典型如被 adopt 的子进程此前已收到 Visible(false)，
                 //  而插件缓存已是 true → 只发"变化"时会永远不再发 true → 该窗口永久隐藏（用户所见"悬浮窗不可见"）。
                 WriteLine(FloatScheduleIpc.Encode(FloatScheduleIpcMsgType.Visible,
-                    new FloatScheduleVisiblePayload { Visible = visible }));
+                    new FloatScheduleVisiblePayload { Visible = visible, FireworksAllowed = fireworksAllowed }));
 
                 try { Connected?.Invoke(); } catch (Exception ex) { _logger.LogDebug(ex, "Connected 事件回调异常（忽略）"); }
 

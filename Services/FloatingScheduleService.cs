@@ -177,6 +177,9 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private FloatScheduleDissolveOverlay? _dissolveOverlayAv;
     private bool _dissolvePendingAv;
     private int _dissolveTokenAv;
+    // 悬浮窗退出效果：向上放 3 发烟花（左/右普通绽放、中间「2027」），与光感粒子消散完全独立
+    private FloatScheduleFireworksOverlay? _fireworksOverlayAv;
+    private TaskCompletionSource<bool>? _fireworksExitTcsAv;
     // 【进程即将退出】宿主关闭时播放粒子消散并等待播完的信号（null=当前不是退出消散）
     private TaskCompletionSource<bool>? _dissolveExitTcsAv;
     // 【进程即将退出】宿主 AppStopping 只处理一次；订阅的处理器引用（StopAsync 可退订）
@@ -191,6 +194,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private Avalonia.Controls.TextBlock? _currentFpsTextAv;
     private FloatScheduleFpsMeter? _fpsMeterAv;
     private Panel? _rootPanelAv;
+    // 悬浮窗主体上方的「2 0 2 7」装饰文本（黄橙渐变 / Sylfaen 60px 加粗，见 FloatScheduleYearBanner）
+    private Avalonia.Controls.TextBlock? _yearBannerAv;
     private Control? _rootContent;
     // 【修复：进度条有时总是满的（对齐 WPF 同一根因）】
     //  Avalonia ProgressBar 虽然不使用 WPF 的命名部件，但其自带模板的 IsVisible/IsIndeterminate 切换 +
@@ -603,6 +608,23 @@ public class FloatingScheduleService : IHostedService, IDisposable
             }
         }
         return null;
+    }
+
+    /// <summary>当前是否处于上课时段（退出烟花仅非上课时段播放）。
+    /// 首选宿主课表状态 OnClass；再用真实时间（含宿主时间偏移）匹配当天课表行 [Start, End) 兜底，
+    /// 避免状态滞后/调试时间导致上课时误播。课表尚未加载且状态非 OnClass 时按非上课处理。</summary>
+    private bool IsCurrentlyOnClassAv()
+    {
+        try
+        {
+            var stateRaw = ReflectProp(_lessonsService, "CurrentState");
+            if (stateRaw is TimeState ts && ts == TimeState.OnClass) return true;
+            if (_lessonsService == null || _showingTomorrowAv || _currentClassRows.Count == 0) return false;
+            var now = GetClassIslandNow();
+            if (_lastRefreshDate != DateTime.MinValue && now.Date != _lastRefreshDate) return false;
+            return FindClassIndexByRealTimeAv(now.TimeOfDay) >= 0;
+        }
+        catch { return false; }
     }
 
     // 【★ 时间跳变/连续上课 高亮定位】用真实时间 now 在 _currentClassRows 中定位"now ∈ [Start, End)"的课行索引；找不到返回 -1
@@ -1110,6 +1132,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         // 【隐藏/显示过渡动画】停止计时器、复位窗口位置与内容状态（窗口即将销毁）
         CancelHideShowAv();
         CancelDissolveHideAv(resumeSampling: false);
+        CancelFireworksExitAv();
         StopRenderKeepAliveAv();   // 停止渲染帧保温（窗口即将销毁）
         StopGlassTimerAv();        // 停止液态玻璃采样节拍器并归还排除捕获（窗口即将销毁）
         try { _edgeEvalCtsAv?.Cancel(); } catch { }
@@ -1135,6 +1158,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try { _fpsMeterAv?.Dispose(); } catch { }
         _fpsMeterAv = null;
         _rootPanelAv = null;
+        _yearBannerAv = null;
         _currentFpsTextAv = null;
         _lastTransparencyModeAv = -1;
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
@@ -1874,10 +1898,22 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _containerBorder.PointerMoved += ContainerBorder_PointerMoved;
         _containerBorder.PointerCaptureLost += ContainerBorder_PointerCaptureLost;
 
-        // 卡片外套一层 Panel：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），Panel 作为稳定的
-        //   窗口内容根（FPS 保温也指向它）。光晕层不在这里：它随材质网格插在文本层下方（见 Apply 的 belowContent）。
+        // 卡片外套一层根容器：材质层会反复替换 _containerBorder.Child（整表重建 / 材质切换），根容器作为稳定的
+        //   窗口内容根（FPS 保温也指向它）。根容器另承载主体上方的「2027」装饰文本：
+        //   透明度 / 可交互性绑定主体（隐藏动画、点击穿透、过渡动画抑制交互自动同步），拖动事件一并挂上（按住文字也能拖窗）。
         _glowAv = new FloatSchedulePointerGlow();
-        _rootPanelAv = new Panel { Children = { _containerBorder } };
+        _yearBannerAv = FloatScheduleYearBanner.Create();
+        _yearBannerAv.Bind(Visual.OpacityProperty, _containerBorder.GetObservable(Visual.OpacityProperty));
+        _yearBannerAv.Bind(InputElement.IsHitTestVisibleProperty, _containerBorder.GetObservable(InputElement.IsHitTestVisibleProperty));
+        _yearBannerAv.PointerPressed += ContainerBorder_PointerPressed;
+        _yearBannerAv.PointerReleased += ContainerBorder_PointerReleased;
+        _yearBannerAv.PointerMoved += ContainerBorder_PointerMoved;
+        _yearBannerAv.PointerCaptureLost += ContainerBorder_PointerCaptureLost;
+        _rootPanelAv = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Children = { _yearBannerAv, _containerBorder }
+        };
         _window.Content = _rootPanelAv;
 
         // 【对齐 ClassIsland】CompositionMaterial.Avalonia 的原生后端不可用（库与 Avalonia 私有 ABI 不匹配）时，
@@ -1907,12 +1943,57 @@ public class FloatingScheduleService : IHostedService, IDisposable
         ApplyRandomTitleAv();
     }
 
+    /// <summary>悬浮窗退出时启动烟花覆盖窗（独立于液态玻璃/光感粒子消散）。返回是否成功启动。</summary>
+    private bool StartFireworksExitAv()
+    {
+        if (_fireworksOverlayAv != null) return true;
+        if (IsCurrentlyOnClassAv())
+        {
+            _logger.LogInformation("上课时段：跳过悬浮窗退出烟花");
+            return false;
+        }
+        if (_window == null || !_window.IsVisible || _rootPanelAv == null) return false;
+        try
+        {
+            var overlay = FloatScheduleFireworksOverlay.TryStart(_window, _rootPanelAv, () =>
+            {
+                _fireworksOverlayAv = null;
+                var tcs = _fireworksExitTcsAv;
+                tcs?.TrySetResult(true);
+            });
+            if (overlay == null) return false;
+            _fireworksOverlayAv = overlay;
+            _logger.LogInformation("悬浮窗退出：播放向上 3 发像素烟花效果（与粒子消散相互独立）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "启动悬浮窗退出烟花失败（忽略）");
+            return false;
+        }
+    }
+
+    private void CancelFireworksExitAv()
+    {
+        var overlay = _fireworksOverlayAv;
+        _fireworksOverlayAv = null;
+        if (overlay != null)
+        {
+            try { overlay.Cancel(); } catch { }
+        }
+        var tcs = _fireworksExitTcsAv;
+        _fireworksExitTcsAv = null;
+        tcs?.TrySetResult(true);
+    }
+
     private void ShowWindow()
     {
         // 【独立进程模式】开关开启即禁止显示进程内窗口（UpdateProgress 500ms Tick 会反复走到这里）
         if (IndependentRequested) return;
         // 正在关闭粒子消散时又被要求显示：取消覆盖窗，恢复为正常可见
         if (_dissolvePendingAv || _dissolveOverlayAv != null) CancelDissolveHideAv(resumeSampling: false);
+        // 退出烟花是独立覆盖窗：重新显示时一并取消，避免天空里残留上一轮退出烟花
+        CancelFireworksExitAv();
         if (_window == null) EnsureWindow();
         if (_window == null) return;
         if (!_window.IsVisible)
@@ -2068,10 +2149,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         if (IndependentRequested) return;
         if (_hostExitDissolveTriedAv) return;   // AppStopping 已经处理（独立助手进程接力 / 独立进程已通知子进程）
         if (_window == null) return;
-        if (ResolveMaterialAv() != 3 || !_settings.FloatingScheduleGlowEnabled) return;
+        bool wantDissolve = ResolveMaterialAv() == 3 && _settings.FloatingScheduleGlowEnabled;
         if (_dragActiveAv || _edgeAnimatingAv) return;
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool started = false;
+        bool fireworksStarted = false;
         try
         {
             await Dispatcher.UIThread.InvokeAsync(() =>
@@ -2092,9 +2174,23 @@ public class FloatingScheduleService : IHostedService, IDisposable
                         try { if (_containerBorder != null) _containerBorder.Opacity = 1; } catch { }
                         try { _window.Position = new PixelPoint(_settings.FloatingSchedulePositionX, _settings.FloatingSchedulePositionY); } catch { }
                     }
-                    _dissolveExitTcsAv = tcs;
-                    started = TryStartDissolveHideAv();
-                    if (!started) _dissolveExitTcsAv = null;
+                    // 【退出烟花】独立于消散：先启动烟花覆盖窗（无论材质/光感），播完各自结束
+                    if (_fireworksOverlayAv == null)
+                    {
+                        _fireworksExitTcsAv = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        fireworksStarted = StartFireworksExitAv();
+                        if (!fireworksStarted) _fireworksExitTcsAv = null;
+                    }
+                    else
+                    {
+                        fireworksStarted = true;
+                    }
+                    if (wantDissolve)
+                    {
+                        _dissolveExitTcsAv = tcs;
+                        started = TryStartDissolveHideAv();
+                        if (!started) _dissolveExitTcsAv = null;
+                    }
                 }
                 catch
                 {
@@ -2104,8 +2200,15 @@ public class FloatingScheduleService : IHostedService, IDisposable
             });
         }
         catch { }
-        if (!started) { tcs.TrySetResult(false); return; }
-        await Task.WhenAny(tcs.Task, Task.Delay(3400));
+        if (!started && !fireworksStarted) { tcs.TrySetResult(false); return; }
+        var waits = new List<Task>();
+        if (started) waits.Add(tcs.Task);
+        else tcs.TrySetResult(false);
+        var fwTcs = _fireworksExitTcsAv;
+        if (fireworksStarted && fwTcs != null) waits.Add(fwTcs.Task);
+        if (waits.Count == 0) return;
+        // 烟花时长已按 250% 放大（约 6.8s）；仅消散超时仍保持 3.6s
+        await Task.WhenAny(Task.WhenAll(waits), Task.Delay(fireworksStarted ? 9000 : 3600));
     }
 
     /// <summary>【进程即将退出】结束等待：退出消散已播完 / 被跳过 / 被取消。</summary>
@@ -2131,7 +2234,12 @@ public class FloatingScheduleService : IHostedService, IDisposable
         {
             if (IndependentRequested)
             {
-                try { _hostProcess?.SendExitShutdownNow(); } catch { }
+                try
+                {
+                    _hostProcess?.SetFireworksAllowed(!IsCurrentlyOnClassAv());
+                    _hostProcess?.SendExitShutdownNow();
+                }
+                catch { }
                 return;
             }
             SpawnExitDissolveHelperAv();
@@ -2142,20 +2250,37 @@ public class FloatingScheduleService : IHostedService, IDisposable
     private void SpawnExitDissolveHelperAv()
     {
         if (!_settings.EnableFloatingSchedule || _window == null || !_window.IsVisible) return;
-        if (ResolveMaterialAv() != 3 || !_settings.FloatingScheduleGlowEnabled) return;
         if (_hideAnimActiveAv || _dragActiveAv || _edgeAnimatingAv) return;
         if (_rootPanelAv == null || _containerBorder == null) return;
         var exe = FloatScheduleHostProcessService.GetPackagedExePathForHelper();
         if (string.IsNullOrEmpty(exe)) return;
-        string dir = Path.Combine(Path.GetTempPath(), "AdvancedTimeIsland", "exit_dissolve", Guid.NewGuid().ToString("N"));
+
+        // 两项退出效果独立：消散按「液态玻璃 + 光感」条件；烟花只要拿到卡片屏幕几何就播放
+        bool wantDissolve = ResolveMaterialAv() == 3 && _settings.FloatingScheduleGlowEnabled;
+        PixelRect fwRect = default;
+        double fwScale = 0;
+        bool hasFireworksGeom = false;
+        if (!IsCurrentlyOnClassAv())
+            hasFireworksGeom = FloatScheduleFireworksOverlay.TryGetCardRectPx(_window, _rootPanelAv, out fwRect, out fwScale);
+
+        string? dir = null;
+        if (wantDissolve)
+        {
+            string candidate = Path.Combine(Path.GetTempPath(), "AdvancedTimeIsland", "exit_dissolve", Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(candidate);
+                if (FloatScheduleDissolveOverlay.TryExportSnapshot(_window, _rootPanelAv, _settings.FloatingScheduleCornerRadius, candidate))
+                    dir = candidate;
+                else
+                    try { Directory.Delete(candidate, true); } catch { }
+            }
+            catch { dir = null; }
+        }
+        if (dir == null && !hasFireworksGeom) return;
+
         try
         {
-            Directory.CreateDirectory(dir);
-            if (!FloatScheduleDissolveOverlay.TryExportSnapshot(_window, _rootPanelAv, _settings.FloatingScheduleCornerRadius, dir))
-            {
-                try { Directory.Delete(dir, true); } catch { }
-                return;
-            }
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exe,
@@ -2165,14 +2290,32 @@ public class FloatingScheduleService : IHostedService, IDisposable
             };
             psi.ArgumentList.Add("--host-dir");
             psi.ArgumentList.Add(AppContext.BaseDirectory.TrimEnd('\\', '/'));
-            psi.ArgumentList.Add("--dissolve-snapshot");
-            psi.ArgumentList.Add(dir);
+            if (dir != null)
+            {
+                psi.ArgumentList.Add("--dissolve-snapshot");
+                psi.ArgumentList.Add(dir);
+            }
+            if (hasFireworksGeom)
+            {
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                psi.ArgumentList.Add("--fireworks-exit");
+                psi.ArgumentList.Add(string.Join(",", new[]
+                {
+                    fwRect.X.ToString(inv),
+                    fwRect.Y.ToString(inv),
+                    fwRect.Width.ToString(inv),
+                    fwRect.Height.ToString(inv),
+                    fwScale.ToString("R", inv),
+                }));
+            }
             System.Diagnostics.Process.Start(psi);
-            _logger.LogInformation("进程即将退出：启动独立助手进程在原位播放向左上粒子消散动画");
+            _logger.LogInformation(dir != null
+                ? "进程即将退出：启动独立助手进程播放粒子消散（含退出烟花）"
+                : "进程即将退出：启动独立助手进程播放退出烟花（未满足消散条件）");
         }
         catch (Exception ex)
         {
-            try { Directory.Delete(dir, true); } catch { }
+            if (dir != null) try { Directory.Delete(dir, true); } catch { }
             _logger.LogDebug(ex, "启动退出消散助手失败（忽略）");
         }
     }
@@ -3182,7 +3325,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 {
                     // 【独立进程模式】定时器即将停转，先显式通知子进程隐藏（未连接时缓存期望可见性，Init 后生效）；
                     //   这是「悬浮窗退出」（关闭总开关）→ 标记 DissolveOnHide=true，子进程播粒子消散（隐藏规则/托盘隐藏不算退出，仍上滑移出）
-                    if (IndependentRequested) _hostProcess?.SendVisible(false, dissolveOnHide: true);
+                    if (IndependentRequested)
+                    {
+                        _hostProcess?.SetFireworksAllowed(!IsCurrentlyOnClassAv());
+                        _hostProcess?.SendVisible(false, dissolveOnHide: true);
+                    }
                     Dispatcher.UIThread.Post(() =>
                     {
                         // 【手动隐藏】关闭总开关同时清掉托盘手动隐藏状态，避免下次打开总开关后悬浮窗仍被隐藏
@@ -3191,6 +3338,8 @@ public class FloatingScheduleService : IHostedService, IDisposable
                         DetachTopmostRefreshAv();
                         // 【修复：调试时间不立刻刷新 - 防内存泄漏】开关关闭时先 Detach 宿主 Settings 订阅（SettingsService 是宿主 singleton）
                         DetachHostSettingsSubscriptionAv();
+                        // 【退出烟花】与光感粒子消散相互独立：无论材质/光感开关、无论是否播消散都先放 3 发烟花
+                        StartFireworksExitAv();
                         // 【光感开启】关闭悬浮窗时播放向左上粒子消散；未接管（无光感/负载>75%/正在过渡）则原样直接隐藏
                         if (!TryStartDissolveHideAv()) HideWindow();
                         StartOrStopTimer();
@@ -3466,6 +3615,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
             try { _fpsMeterAv?.Dispose(); } catch { }
         _fpsMeterAv = null;
         _rootPanelAv = null;
+        _yearBannerAv = null;
         _currentFpsTextAv = null;
         _lastTransparencyModeAv = -1;
         _backdropSignatureAv = null;   // 窗口销毁 → 透明级别缓存失效，下次重建重新应用
@@ -4005,10 +4155,11 @@ public class FloatingScheduleService : IHostedService, IDisposable
         w = h = 0;
         try
         {
-            if (_window == null || _containerBorder == null) return false;
-            var tl = _containerBorder.PointToScreen(new Point(0, 0));
-            var br = _containerBorder.PointToScreen(
-                new Point(_containerBorder.Bounds.Width, _containerBorder.Bounds.Height));
+            // 根容器 = 整个窗口内容（主体上方还挂着「2027」装饰文本），窗口尺寸/贴边判定都按根容器算
+            if (_window == null || _rootPanelAv == null) return false;
+            var tl = _rootPanelAv.PointToScreen(new Point(0, 0));
+            var br = _rootPanelAv.PointToScreen(
+                new Point(_rootPanelAv.Bounds.Width, _rootPanelAv.Bounds.Height));
             w = br.X - tl.X;
             h = br.Y - tl.Y;
             return w > 0 && h > 0;
@@ -4824,6 +4975,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
                 _lastSentVisibleAv = wantVisible;
                 _lastVisibleChangeTicksAv = Environment.TickCount64;
             }
+            _hostProcess?.SetFireworksAllowed(!IsCurrentlyOnClassAv());
             _hostProcess?.SendVisible(wantVisible);
             return;
         }
@@ -5282,16 +5434,16 @@ public class FloatingScheduleService : IHostedService, IDisposable
         try
         {
             if (_window == null || !_window.IsVisible) return false;
-            if (_containerBorder == null) return false;
+            if (_rootPanelAv == null) return false;
 #if WINDOWS
             if (OperatingSystem.IsWindows() && _window != null)
             {
                 if (!GetCursorPos(out var pt)) return false;
-                // 用容器边框本身在屏幕上的矩形做判断（比 Window.ClientRect 更精确，Avalonia 装饰/阴影可能在外层）
-                if (!_containerBorder.IsEffectivelyVisible) return false;
-                var topLeft = _containerBorder.PointToScreen(new Point(0, 0));
-                var bottomRight = _containerBorder.PointToScreen(
-                    new Point(_containerBorder.Bounds.Width, _containerBorder.Bounds.Height));
+                // 用窗口内容根控件在屏幕上的矩形做判断（含主体上方的「2027」装饰文本；比 Window.ClientRect 更精确，Avalonia 装饰/阴影可能在外层）
+                if (!_rootPanelAv.IsEffectivelyVisible) return false;
+                var topLeft = _rootPanelAv.PointToScreen(new Point(0, 0));
+                var bottomRight = _rootPanelAv.PointToScreen(
+                    new Point(_rootPanelAv.Bounds.Width, _rootPanelAv.Bounds.Height));
                 return (topLeft.X <= pt.X && pt.X < bottomRight.X &&
                         topLeft.Y <= pt.Y && pt.Y < bottomRight.Y);
             }
@@ -6473,6 +6625,10 @@ public class FloatingScheduleService : IHostedService, IDisposable
         _glassHwndAv = hwnd;
         _glassPxWAv = (int)Math.Round(size.Width * sc);
         _glassPxHAv = (int)Math.Round(size.Height * sc);
+        // 卡片在窗口内容根内的偏移（顶部「2027」装饰文本占位）：液态玻璃抓帧/折射只取卡片矩形
+        var cardOffset = _containerBorder.Bounds.Position;
+        _glassOffsetXPxAv = Math.Max(0, (int)Math.Round(cardOffset.X * sc));
+        _glassOffsetYPxAv = Math.Max(0, (int)Math.Round(cardOffset.Y * sc));
         _glassCornerPxAv = _settings.FloatingScheduleCornerRadius * sc;
         _glassPreventCaptureAv = _settings.FloatingSchedulePreventCapture;
         SampleGlassBackdropAv();   // 尺寸/材质刚变化时立即采一帧，不必等下一个节拍
@@ -6482,6 +6638,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
     // 采样参数缓存（UI 线程写、采样线程读）
     IntPtr _glassHwndAv;
     int _glassPxWAv, _glassPxHAv;
+    int _glassOffsetXPxAv, _glassOffsetYPxAv;   // 卡片相对窗口内容根的物理像素偏移
     double _glassCornerPxAv;
     bool _glassPreventCaptureAv;
 
@@ -6539,7 +6696,7 @@ public class FloatingScheduleService : IHostedService, IDisposable
         }
         _glassAv.PreventCapture = _glassPreventCaptureAv;
         _glassAv.CapturePredictionFrames = _settings.FloatingScheduleGlassCapturePredictionFrames;
-        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv, out bool idle))
+        if (!_glassAv.CaptureAndRefract(hwnd, w, h, _glassCornerPxAv, _glassOffsetXPxAv, _glassOffsetYPxAv, out bool idle))
         {
             // 桌面真的静止（DDA 没有新合成帧）：这是正常的空闲帧，保持上一帧即可。
             // 绝不能走下面的"失败自愈"——那会每 10 秒打一条"采样连续失败"的假日志，

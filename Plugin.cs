@@ -2541,6 +2541,32 @@ public class Plugin : PluginBase
             );
         }
 
+        // ========== AB 周 ==========
+        // 学期开始日自动取自宿主（ClassIsland 单周开始时间），以其为第 1 周第 1 天，
+        // A 单周固定为奇数组（第 1、3、5… 周），B 双周为偶数组。
+        // 与其他时间规则组合使用，可实现“A 单周做语文周测、B 双周做数学周测”这类隔周轮换的提醒。
+        services.AddRule<ABWeekRuleSettings, ABWeekRuleSettingsControl>(
+            "advancedtimeisland.ab_week", // 规则唯一 ID
+            "AB 周", // 显示名称
+            "\uE362", // 日历图标
+            settings =>
+            {
+                if (settings is not ABWeekRuleSettings s) // 类型检查
+                    return false;
+
+                var semesterStartDate = SemesterStartService.CurrentSemesterStartDate; // 从宿主获取学期开始日
+                if (semesterStartDate == null)
+                    return false;
+
+                var now = GetCurrentTime(); // 使用宿主校时后的当前时间
+                if (!WeekNumberHelper.TryGetABWeek(
+                        now, semesterStartDate.Value, out _, out var isAWeek)) // 早于学期开始日视为不成立
+                    return false;
+
+                return isAWeek == s.ExpectAWeek; // 当前周类型与“判断当前为”一致时成立
+            }
+        );
+
         // ========== 接管宿主内置「是否日出/日落」条件 ==========
         // 接管（覆盖）宿主规则的思路：
         //   1. 先从宿主全局规则字典 IRulesetService.Rules 里移除原来的同 Id 规则；

@@ -316,11 +316,18 @@ function Set-ManifestVersion {
     $baseVersion = "$($match.Groups[1].Value).$($match.Groups[2].Value).$($match.Groups[3].Value).$($match.Groups[4].Value)"
 
     if ($TargetFramework -eq "net10.0") {
-        $newVersion = "2.2.$($match.Groups[3].Value).$($match.Groups[4].Value)"
+        # 2.0.x.x 沿用旧规则：net10 发布号映射为 2.2.x.x；其他主版本（如 3.0.7.3）两包共用 manifest 版本号。
+        if ($match.Groups[1].Value -eq "2" -and $match.Groups[2].Value -eq "0") {
+            $newVersion = "2.2.$($match.Groups[3].Value).$($match.Groups[4].Value)"
+        }
+        else {
+            Write-Host "Manifest version ($TargetFramework): $baseVersion"
+            return
+        }
     }
     else {
-        # net8 包必须落在 2.0.x.x；源 manifest 若已偏离则提示（不改写，避免擅自变更版本号）
-        if (-not $baseVersion.StartsWith("2.0.")) {
+        # 2.x 系列的 net8 包必须落在 2.0.x.x；源 manifest 若已偏离则提示（不改写，避免擅自变更版本号）
+        if ($match.Groups[1].Value -eq "2" -and -not $baseVersion.StartsWith("2.0.")) {
             Write-Warning "net8 version '$baseVersion' does not start with 2.0; expected 2.0.x.x."
         }
         Write-Host "Manifest version ($TargetFramework): $baseVersion"

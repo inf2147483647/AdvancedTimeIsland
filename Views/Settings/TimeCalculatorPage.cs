@@ -225,7 +225,7 @@ public class TimeCalculatorPage : UserControl
         {
             MinWidth = 220,
             VerticalAlignment = VerticalAlignment.Center,
-            Watermark = "例如：1d2h3m4s"
+            Watermark = "例如：1d2h3m4s / 1年6个月"
         };
         row.Children.Add(_subtrahendTextBox);
 
@@ -242,7 +242,7 @@ public class TimeCalculatorPage : UserControl
 
         _subtrahendHint = new TextBlock
         {
-            Text = "格式化规则：D总天数 H总小时 M总分钟 S总秒 X总毫秒 d天 h小时 m分钟 s秒 yy年 YY总年 mo月 MO总月\n大写小写不共存，大写规则互斥，不能出现3YY6mo的现象",
+            Text = "格式化规则：D总天数 H总小时 M总分钟 S总秒 X总毫秒 d天 h小时 m分钟 s秒 yy年 YY总年 mo月 MO总月\n支持中文输入：年 个月/月/mo 天 小时 分钟 秒 毫秒，例如 1年6个月、1年3月4天23小时55分钟12秒\n大写小写不共存，大写规则互斥，不能出现3YY6mo的现象",
             FontSize = 11,
             Foreground = ThemeHelper.GetGrayBrush(),
             TextWrapping = TextWrapping.Wrap,
@@ -406,7 +406,7 @@ public class TimeCalculatorPage : UserControl
 
             var isForward = LunarHelper.Compare(result, minuend) >= 0;
 
-            var formatStr = FormatTimeDiffLowercase(minuend, result);
+            var formatStr = FormatTimeDiff(minuend, result);
 
             if (_subDirectionTabStrip != null)
                 _subDirectionTabStrip.SelectedIndex = isForward ? 0 : 1;
@@ -436,44 +436,12 @@ public class TimeCalculatorPage : UserControl
 
         input = input.Trim();
 
-        var upperUnits = new List<string>();
-        var lowerUnits = new List<string>();
-
-        var allUnits = new[] { "YY", "MO", "D", "H", "M", "S", "X", "yy", "mo", "d", "h", "m", "s", "x" };
-
-        foreach (var unit in allUnits)
-        {
-            string numPattern;
-            if (char.IsUpper(unit[0]))
-                numPattern = @"(\d+(?:\.\d+)?)";
-            else
-                numPattern = @"(\d+)";
-            var pattern = $@"{numPattern}\s*{unit}(?![a-zA-Z])";
-            if (Regex.IsMatch(input, pattern))
-            {
-                if (char.IsUpper(unit[0]))
-                    upperUnits.Add(unit);
-                else
-                    lowerUnits.Add(unit);
-            }
-        }
-
-        if (upperUnits.Count > 0 && lowerUnits.Count > 0)
-        {
-            throw new ArgumentException("大写和小写格式符不能同时使用");
-        }
-
-        if (upperUnits.Count > 1)
-        {
-            throw new ArgumentException("大写格式符互斥，只能使用一个大写单位");
-        }
-
         BigInteger totalMilliseconds = 0;
         int years = 0;
         int months = 0;
 
-        // 处理大写单位（支持小数）
-        var upperPatterns = new (string Pattern, Func<decimal, BigInteger> Converter)[]
+        // 大写单位（总量，互斥，支持小数）
+        var upperUnits = new (string Pattern, Func<decimal, BigInteger> Converter)[]
         {
             (@"(\d+(?:\.\d+)?)\s*YY(?![a-zA-Z])", v => (BigInteger)(v * 86400000 * 365)),
             (@"(\d+(?:\.\d+)?)\s*MO(?![a-zA-Z])", v => (BigInteger)(v * 86400000 * 30)),
@@ -484,7 +452,55 @@ public class TimeCalculatorPage : UserControl
             (@"(\d+(?:\.\d+)?)\s*X(?![a-zA-Z])", v => (BigInteger)v),
         };
 
-        foreach (var (pattern, converter) in upperPatterns)
+        // 小写单位（整数）与中文单位（整数，按小写规则处理：
+        // 年、月按日历加减，其余按固定时长累加；月份支持“月”“个月”“mo”）
+        var lowerUnits = new (string Pattern, Action<BigInteger> Setter)[]
+        {
+            (@"(\d+)\s*yy(?![a-zA-Z])", v => years = (int)v),
+            (@"(\d+)\s*mo(?![a-zA-Z])", v => months = (int)v),
+            (@"(\d+)\s*d(?![a-zA-Z])", v => totalMilliseconds += v * 86400000),
+            (@"(\d+)\s*h(?![a-zA-Z])", v => totalMilliseconds += v * 3600000),
+            (@"(\d+)\s*m(?![a-zA-Z])", v => totalMilliseconds += v * 60000),
+            (@"(\d+)\s*s(?![a-zA-Z])", v => totalMilliseconds += v * 1000),
+            (@"(\d+)\s*x(?![a-zA-Z])", v => totalMilliseconds += v),
+            (@"(\d+)\s*年", v => years = (int)v),
+            (@"(\d+)\s*(?:个\s*)?月", v => months = (int)v),
+            (@"(\d+)\s*天", v => totalMilliseconds += v * 86400000),
+            (@"(\d+)\s*小时", v => totalMilliseconds += v * 3600000),
+            (@"(\d+)\s*分钟", v => totalMilliseconds += v * 60000),
+            (@"(\d+)\s*毫秒", v => totalMilliseconds += v),
+            (@"(\d+)\s*秒", v => totalMilliseconds += v * 1000),
+        };
+
+        var upperUnitCount = 0;
+        foreach (var (pattern, _) in upperUnits)
+        {
+            if (Regex.IsMatch(input, pattern))
+                upperUnitCount++;
+        }
+
+        var hasLowerUnit = false;
+        foreach (var (pattern, _) in lowerUnits)
+        {
+            if (Regex.IsMatch(input, pattern))
+            {
+                hasLowerUnit = true;
+                break;
+            }
+        }
+
+        if (upperUnitCount > 0 && hasLowerUnit)
+        {
+            throw new ArgumentException("大写和小写格式符不能同时使用");
+        }
+
+        if (upperUnitCount > 1)
+        {
+            throw new ArgumentException("大写格式符互斥，只能使用一个大写单位");
+        }
+
+        // 处理大写单位（支持小数）
+        foreach (var (pattern, converter) in upperUnits)
         {
             var match = Regex.Match(input, pattern);
             if (match.Success)
@@ -496,19 +512,8 @@ public class TimeCalculatorPage : UserControl
             }
         }
 
-        // 处理小写单位（整数）
-        var lowerPatterns = new (string Pattern, Action<BigInteger> Setter)[]
-        {
-            (@"(\d+)\s*yy(?![a-zA-Z])", v => years = (int)v),
-            (@"(\d+)\s*mo(?![a-zA-Z])", v => months = (int)v),
-            (@"(\d+)\s*d(?![a-zA-Z])", v => totalMilliseconds += v * 86400000),
-            (@"(\d+)\s*h(?![a-zA-Z])", v => totalMilliseconds += v * 3600000),
-            (@"(\d+)\s*m(?![a-zA-Z])", v => totalMilliseconds += v * 60000),
-            (@"(\d+)\s*s(?![a-zA-Z])", v => totalMilliseconds += v * 1000),
-            (@"(\d+)\s*x(?![a-zA-Z])", v => totalMilliseconds += v),
-        };
-
-        foreach (var (pattern, setter) in lowerPatterns)
+        // 处理小写单位与中文单位（整数）
+        foreach (var (pattern, setter) in lowerUnits)
         {
             var match = Regex.Match(input, pattern);
             if (match.Success)
@@ -527,7 +532,7 @@ public class TimeCalculatorPage : UserControl
         return result;
     }
 
-    private static string FormatTimeDiffLowercase(DateTime start, DateTime end)
+    private static string FormatTimeDiff(DateTime start, DateTime end)
     {
         var isForward = LunarHelper.Compare(end, start) >= 0;
         var earlier = isForward ? start : end;
@@ -586,12 +591,12 @@ public class TimeCalculatorPage : UserControl
 
         var parts = new List<string>();
 
-        if (years > 0) parts.Add($"{years}yy");
-        if (months > 0) parts.Add($"{months}mo");
-        if (days > 0) parts.Add($"{days}d");
-        if (hours > 0) parts.Add($"{hours}h");
-        if (minutes > 0) parts.Add($"{minutes}m");
-        if (seconds > 0 || parts.Count == 0) parts.Add($"{seconds}s");
+        if (years > 0) parts.Add($"{years}年");
+        if (months > 0) parts.Add($"{months}个月");
+        if (days > 0) parts.Add($"{days}天");
+        if (hours > 0) parts.Add($"{hours}小时");
+        if (minutes > 0) parts.Add($"{minutes}分钟");
+        if (seconds > 0 || parts.Count == 0) parts.Add($"{seconds}秒");
 
         return string.Join("", parts);
     }

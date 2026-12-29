@@ -20,6 +20,8 @@ internal static class Program
     public static string PipeName { get; private set; } = FloatScheduleIpc.PipeName;
     /// <summary>【进程退出消散助手】非空 = 无管道一次性模式：读取该目录的 snapshot.bgra/meta.txt，在原位播完粒子消散后退出。</summary>
     public static string SnapshotDir { get; private set; } = "";
+    /// <summary>【进程退出效果助手】非空 = 该模式还要独立播放退出烟花；格式 "x,y,w,h,scale"（卡片屏幕物理像素矩形 + 渲染缩放）。</summary>
+    public static string FireworksExit { get; private set; } = "";
     public static int ParentPid { get; private set; } = -1;
     /// <summary>跟随启停（初始值来自 --follow-lifetime；运行中以 settings 消息热更新，看门狗触发时读最新值）。</summary>
     public static volatile bool FollowHostLifetime = true;
@@ -157,7 +159,7 @@ internal static class Program
 
             // ⑤ 单实例保护（Mutex 仅启动时获取；"单实例保护"设置变化无需重启，自下次启动生效）
             //   退出消散助手模式不参与单实例（与主悬浮窗子进程并存，播完即退）
-            bool snapshotMode = !string.IsNullOrEmpty(SnapshotDir);
+            bool snapshotMode = !string.IsNullOrEmpty(SnapshotDir) || !string.IsNullOrEmpty(FireworksExit);
             if (SingleInstance && !snapshotMode)
             {
                 if (!TryAcquireSingleInstanceLock())
@@ -262,9 +264,10 @@ internal static class Program
                 // Avalonia 文件版本、或与自身编译目标冲突时用于加严判定，正常时以自身编译目标为准。
                 case "--avalonia-major" when i + 1 < args.Length && int.TryParse(args[i + 1], out var avm): HostExpectedAvaloniaMajor = avm; i++; break;
                 case "--dissolve-snapshot" when i + 1 < args.Length: SnapshotDir = args[++i]; break;
+                case "--fireworks-exit" when i + 1 < args.Length: FireworksExit = args[++i]; break;
             }
         }
-        return !string.IsNullOrEmpty(PipeName) || !string.IsNullOrEmpty(SnapshotDir);
+        return !string.IsNullOrEmpty(PipeName) || !string.IsNullOrEmpty(SnapshotDir) || !string.IsNullOrEmpty(FireworksExit);
     }
 
     // ===================== 单实例 =====================

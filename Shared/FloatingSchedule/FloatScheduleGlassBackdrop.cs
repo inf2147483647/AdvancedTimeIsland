@@ -228,48 +228,70 @@ public sealed class FloatScheduleGlassBackdrop
 
     public string? LastRejectReason { get; private set; }
 
-    /// <summary>优先 DDA、不可用时回退 GDI 的抓帧入口。返回 true 表示 _capBuf 里是可用内容。</summary>
-    bool CaptureWithPreferredBackend(int x, int y, int w, int h, out bool noNewFrame)
+    /// <summary>
+    /// 优先 DDA、不可用时回退 GDI 的抓帧入口。返回 true 表示 _capBuf 里是可用内容。
+    /// <paramref name="monitor"/> 为窗口当前所在显示器（HMONITOR）：DDA 会话绑定单台输出（含该输出的 HDR/SDR 状态
+    /// 与坐标原点），跨屏后必须销毁重建；采样区越出该输出（窗口跨两台显示器）时退回 GDI。
+    /// </summary>
+    bool CaptureWithPreferredBackend(int x, int y, int w, int h, IntPtr monitor, out bool noNewFrame)
     {
         noNewFrame = false;
         long now = Environment.TickCount64;
+        // 跨屏 / 显示器重配：旧会话绑定的输出已不是窗口所在的那台，直接丢弃重建
+        if (_dda != null && _dda.Monitor != monitor)
+        {
+            _dda.Dispose();
+            _dda = null;
+            _ddaRetryTick = 0;
+            _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
+        }
         if (_dda == null && now >= _ddaRetryTick)
         {
-            _dda = FloatScheduleDesktopDuplication.TryCreate(out string? error);
+            _dda = FloatScheduleDesktopDuplication.TryCreate(monitor, out string? error);
             _ddaUnavailableReason = error;
             if (_dda == null)
             {
                 _ddaRetryTick = now + 2000;
             }
+            else
+            {
+                // 新会话还没有缓存过任何一帧：首次无新帧时必须交给 GDI 抓一帧，不能按"区域未变"直接 idle
+                _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
+            }
         }
 
         if (_dda != null)
         {
-            try
+            // DDA 只能覆盖它绑定的那台显示器；窗口跨两台显示器（或预测位置越出该输出）时退回 GDI 整屏抓取
+            if (_dda.ContainsRegion(x, y, w, h))
             {
-                if (_dda.TryCaptureRegion(x, y, w, h, _capBuf!)) return true;
-                // DDA 超时 = 桌面图像本身没有新合成帧。
-                // 但如果请求的矩形已经变了（窗口拖动 / 采集预测平移），上一帧只覆盖旧屏幕位置，
-                // 继续复用会让玻璃背景停在旧位置、采集预测偏移完全看不到效果。
-                // 这种"桌面静止但窗口在动"的情况必须落到下面用 GDI 抓新位置。
-                if (x == _lastCapX && y == _lastCapY && w == _lastCapW && h == _lastCapH)
+                try
                 {
-                    LastRejectReason = "桌面复制暂无新帧（桌面静止且抓帧区域未变）";
-                    noNewFrame = true;
-                    return false;
+                    if (_dda.TryCaptureRegion(x, y, w, h, _capBuf!)) return true;
+                    // DDA 超时 = 桌面图像本身没有新合成帧。
+                    // 但如果请求的矩形已经变了（窗口拖动 / 采集预测平移），上一帧只覆盖旧屏幕位置，
+                    // 继续复用会让玻璃背景停在旧位置、采集预测偏移完全看不到效果。
+                    // 这种"桌面静止但窗口在动"的情况必须落到下面用 GDI 抓新位置。
+                    if (x == _lastCapX && y == _lastCapY && w == _lastCapW && h == _lastCapH)
+                    {
+                        LastRejectReason = "桌面复制暂无新帧（桌面静止且抓帧区域未变）";
+                        noNewFrame = true;
+                        return false;
+                    }
                 }
-            }
-            catch (Exception ex)
-            {
-                // ACCESS_LOST / 分辨率或桌面重配：丢弃会话、本帧回退 GDI、2 秒后重建
-                LastRejectReason = $"桌面复制中断，回退 GDI: {ex.Message}";
-                _dda.Dispose();
-                _dda = null;
-                _ddaRetryTick = now + 2000;
+                catch (Exception ex)
+                {
+                    // ACCESS_LOST / 分辨率或桌面重配 / HDR 状态切换：丢弃会话、本帧回退 GDI、2 秒后重建
+                    LastRejectReason = $"桌面复制中断，回退 GDI: {ex.Message}";
+                    _dda.Dispose();
+                    _dda = null;
+                    _ddaRetryTick = now + 2000;
+                    _lastCapX = int.MinValue; _lastCapY = int.MinValue; _lastCapW = 0; _lastCapH = 0;
+                }
             }
         }
 
-        // DDA 不可用、超时但抓帧区域已变化（或 DDA 中途中断）→ GDI 抓当前矩形。
+        // DDA 不可用、超时但抓帧区域已变化（或 DDA 中途中断 / 区域越出绑定输出）→ GDI 抓当前矩形。
         // 桌面静止且窗口不动时上面已 idle 早退，不会白白吃 GDI 的一个合成周期等待。
         if (FloatScheduleScreenCapture.TryCaptureScreenRegion(_session, x, y, w, h, _capBuf!)) return true;
         LastRejectReason = "BitBlt / GetDIBits 抓帧失败";
@@ -281,13 +303,20 @@ public sealed class FloatScheduleGlassBackdrop
     /// 采样期间持续把悬浮窗排除出捕获，停止采样 400ms 后自动恢复。
     /// </summary>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx)
-        => CaptureAndRefract(hwnd, w, h, cornerPx, out _);
+        => CaptureAndRefract(hwnd, w, h, cornerPx, 0, 0, out _);
 
     /// <param name="idle">
     /// 返回 false 时进一步区分「桌面真的静止」：DDA 没有新合成帧属于正常空闲（保持上一帧即可），
     /// 不是采样失败——调用方不能据此报错或触发参数重同步，否则日志会被"失败"刷屏。
     /// </param>
     public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx, out bool idle)
+        => CaptureAndRefract(hwnd, w, h, cornerPx, 0, 0, out idle);
+
+    /// <summary>
+    /// 抓帧并折射。contentOffsetX/Y 为卡片相对窗口原点的物理像素偏移（如窗口顶部另有装饰文本时卡片整体下移）；
+    /// 卡片矩形 = 窗口矩形扣除偏移后的右下部分，抓帧、折射与黑帧判定都以卡片矩形为准。
+    /// </summary>
+    public bool CaptureAndRefract(IntPtr hwnd, int w, int h, double cornerPx, int contentOffsetX, int contentOffsetY, out bool idle)
     {
         idle = false;
         // 物理帧间隔按窗口所在显示器刷新率取值（换屏 / 定时刷新；高刷屏一帧远短于 16.7ms）
@@ -307,13 +336,18 @@ public sealed class FloatScheduleGlassBackdrop
             LastRejectReason = "取窗口矩形失败（句柄可能已失效）";
             return false;
         }
-        w = rectW; h = rectH;
-        if (w < 4 || h < 4) { LastRejectReason = $"窗口尺寸过小 {w}x{h}"; return false; }
         if (!FloatScheduleScreenCapture.TryGetWindowOrigin(hwnd, out int ox, out int oy))
         {
             LastRejectReason = "取窗口原点失败";
             return false;
         }
+        // 卡片矩形 = 窗口矩形去掉内容偏移（顶部装饰条占位）：抓帧原点与宽高都只覆盖卡片本体。
+        contentOffsetX = Math.Clamp(contentOffsetX, 0, Math.Max(0, rectW));
+        contentOffsetY = Math.Clamp(contentOffsetY, 0, Math.Max(0, rectH));
+        ox += contentOffsetX;
+        oy += contentOffsetY;
+        w = rectW - contentOffsetX; h = rectH - contentOffsetY;
+        if (w < 4 || h < 4) { LastRejectReason = $"卡片尺寸过小 {w}x{h}"; return false; }
         // 抓帧区域必须完整落在虚拟桌面内：隐藏/显示过渡与贴边滑出时窗口在屏幕外，
         // 越界部分 BitBlt 只会给出纯黑，这种帧没有意义（等窗口回到屏内自然会恢复采样）。
         if (!FloatScheduleScreenCapture.IsRegionFullyOnScreen(ox, oy, w, h))
@@ -370,7 +404,7 @@ public sealed class FloatScheduleGlassBackdrop
         //   锁屏 / 会话被占用 / 远程会话时 DDA 不可用 → 自动回退 GDI，并每 2 秒重试。
         //   桌面静止（DDA 无新帧）或抓帧失败时直接保持上一帧：光晕/粒子已是独立渲染层，
         //   不再需要"复用旧背景重算一遍"来推进它们的动画。
-        if (!CaptureWithPreferredBackend(capOx - padL, capOy - padT, capW, capH, out bool noNewFrame))
+        if (!CaptureWithPreferredBackend(capOx - padL, capOy - padT, capW, capH, _refreshMonitor, out bool noNewFrame))
         {
             idle = noNewFrame;   // 桌面静止：正常的空闲帧，不是失败
             return false;

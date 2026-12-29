@@ -47,6 +47,11 @@ public sealed class FloatScheduleShutdownPayload
     /// false / 旧包不发 = 普通停止（重启、切换模式等），立即退出。
     /// </summary>
     public bool Dissolve { get; set; }
+    /// <summary>
+    /// 是否允许播放退出烟花（仅非上课时段才播放）。插件在发送时按当前课表状态填写；
+    /// 旧版插件不传该字段时默认 true（保持原有行为）。
+    /// </summary>
+    public bool FireworksAllowed { get; set; } = true;
 }
 
 /// <summary>Init 消息体。</summary>
@@ -73,6 +78,11 @@ public sealed class FloatScheduleVisiblePayload
     /// 旧版插件不传该字段时默认 false（只上滑移出）。
     /// </summary>
     public bool DissolveOnHide { get; set; }
+    /// <summary>
+    /// 当前是否允许播放退出烟花（仅非上课时段才播放）。插件在每次下发可见性时按当前课表状态填写，
+    /// 子进程据此门控「关闭总开关 / 托盘退出 / 退出至内置」等路径；旧版插件不传该字段时默认 true。
+    /// </summary>
+    public bool FireworksAllowed { get; set; } = true;
 }
 
 /// <summary>Ready 消息体。</summary>
@@ -132,8 +142,9 @@ public static class FloatScheduleIpc
     /// v5：新增 Log 消息（子进程诊断日志回传宿主；用于"防隐藏窗口"记录具体隐藏方式）。
     /// v6：Visible 消息新增 DissolveOnHide（仅关闭总开关的退出才播粒子消散，普通隐藏上滑移出）；
     ///     Shutdown 消息新增 Dissolve（宿主进程退出时，子进程退出前先播完粒子消散）。
+    /// v7：Visible / Shutdown 新增 FireworksAllowed（仅非上课时段才播放退出烟花；旧版不传默认 true）。
     /// </summary>
-    public const int ProtocolVersion = 6;
+    public const int ProtocolVersion = 7;
 
     /// <summary>子进程单实例 Mutex 名（"单实例保护"开启时使用）。</summary>
     public const string SingleInstanceMutexName = @"Global\AdvancedTimeIsland.FloatSchedule.v2";

@@ -58,7 +58,9 @@ internal sealed class FloatScheduleChildWindow : Window
     CancellationTokenSource _cts = new();
 
     Border _card;
-    readonly Panel _rootPanel = new();
+    // 悬浮窗主体上方的「2 0 2 7」装饰文本（黄橙渐变 / Sylfaen 60px 加粗，见 FloatScheduleYearBanner）
+    readonly TextBlock _yearBanner;
+    readonly StackPanel _rootPanel = new() { Orientation = Orientation.Vertical };
     FloatScheduleProgressRefs? _refs;
     FloatScheduleRenderModel? _lastModel;
     // 背板 API 的幂等签名：输入未变就完全不碰 DWM / 窗口透明级别（重复调用会让系统重新合成 → 可见闪烁）
@@ -67,6 +69,7 @@ internal sealed class FloatScheduleChildWindow : Window
     bool _initialPositionApplied;
     bool _hostVisible = true;          // 插件 HideMode 判定结果（false=被要求隐藏）
     bool _hostHideAsExit;              // 本次宿主要求隐藏是否属于「悬浮窗退出」（关闭总开关）→ 播粒子消散；普通隐藏仍上滑移出
+    bool _fireworksAllowed = true;     // 仅非上课时段才播放退出烟花（由宿主 Visible/Shutdown 消息同步）
     bool _trayHidden;                  // 托盘菜单手动隐藏（独立于插件判定；再次点托盘可显示）
     bool _firstDataReceived;
     int _exitRequested;                // 托盘"退出"幂等标记（Command 与 Click 双挂，防止重复处理）
@@ -88,7 +91,11 @@ internal sealed class FloatScheduleChildWindow : Window
     int _dissolveToken;
     // 【进程即将退出】退出前先播完粒子消散：标志位 + 等待信号 + 幂等闸门
     bool _dissolveForExit;
-    TaskCompletionSource<bool>? _exitDissolveTcs;
+    // 悬浮窗退出效果：向上 3 发烟花（左/右普通绽放、中间「2027」），与光感粒子消散完全独立
+    FloatScheduleFireworksOverlay? _fireworksOverlay;
+    bool _exitWaitingDissolve;
+    bool _exitWaitingFireworks;
+    TaskCompletionSource<bool>? _exitEffectsTcs;
     int _exitStarted;
 
     public FloatScheduleChildWindow()
@@ -121,8 +128,17 @@ internal sealed class FloatScheduleChildWindow : Window
             BorderThickness = FloatScheduleRenderer.CardBorderThickness,
             Background = new SolidColorBrush(Color.FromArgb(0xCC, 0x2D, 0x2D, 0x30)),
         };
-        // 卡片外套一层 Panel：材质层会反复替换 _card.Child（整表重建 / 材质切换），Panel 作为稳定的
-        //   窗口内容根（FPS 保温也指向它）。光晕层不在这里：它随材质网格插在文本层下方（见 Apply 的 belowContent）。
+        // 根容器（Vertical StackPanel）：上方「2027」装饰文本 + 下方卡片主体。
+        // 装饰文本的透明度 / 可交互性绑定主体（隐藏淡出、点击穿透、过渡动画抑制交互自动同步），
+        // 拖动事件一并挂上（按住文字也能拖窗）。UV：材质层只替换 _card.Child，不影响根容器。
+        _yearBanner = FloatScheduleYearBanner.Create();
+        _yearBanner.Bind(Visual.OpacityProperty, _card.GetObservable(Visual.OpacityProperty));
+        _yearBanner.Bind(InputElement.IsHitTestVisibleProperty, _card.GetObservable(InputElement.IsHitTestVisibleProperty));
+        _yearBanner.PointerPressed += Card_PointerPressed;
+        _yearBanner.PointerReleased += Card_PointerReleased;
+        _yearBanner.PointerMoved += Card_PointerMoved;
+        _yearBanner.PointerCaptureLost += Card_PointerCaptureLost;
+        _rootPanel.Children.Add(_yearBanner);
         _rootPanel.Children.Add(_card);
         Content = _rootPanel;
         // 【空窗期占位】Init 只带行为设置，课表渲染模型要等宿主整理完档案才推送；这段时间卡片没有内容，
@@ -164,6 +180,7 @@ internal sealed class FloatScheduleChildWindow : Window
         Closed += (_, _) =>
         {
             try { CancelDissolve(); } catch { }
+            try { CancelFireworksOverlay(); } catch { }
             try { _pointerDragHook?.Dispose(); } catch { }
             _pointerDragHook = null;
             _nativeTouchDragActive = false;
@@ -322,7 +339,7 @@ internal sealed class FloatScheduleChildWindow : Window
     void ReportCardSizeIfChanged()
     {
         if (_lastModel == null || _loadingHost != null) return;
-        var size = ClientSize;
+        var size = _card.Bounds.Size;   // 只回报卡片主体尺寸（不含顶部「2027」装饰条）
         if (size.Width < 1 || size.Height < 1) return;
         if (Math.Abs(size.Width - _lastReportedSizeW) < 0.5 && Math.Abs(size.Height - _lastReportedSizeH) < 0.5) return;
         _lastReportedSizeW = size.Width;
@@ -551,6 +568,10 @@ internal sealed class FloatScheduleChildWindow : Window
         _glassHwnd = hwnd;
         _glassPxW = (int)Math.Round(size.Width * sc);
         _glassPxH = (int)Math.Round(size.Height * sc);
+        // 卡片在窗口内容根内的偏移（顶部「2027」装饰文本占位）：液态玻璃抓帧/折射只取卡片矩形
+        var cardOffset = _card.Bounds.Position;
+        _glassOffsetX = Math.Max(0, (int)Math.Round(cardOffset.X * sc));
+        _glassOffsetY = Math.Max(0, (int)Math.Round(cardOffset.Y * sc));
         _glassCornerPx = _snap.CornerRadius * sc;
         // 果冻效果开关（仅液态玻璃；关闭时立即复位形变，避免残留缩放）
         bool jelly = _snap.JellyEnabled;
@@ -566,6 +587,7 @@ internal sealed class FloatScheduleChildWindow : Window
     // 采样参数缓存（UI 线程写、采样线程读）
     IntPtr _glassHwnd;
     int _glassPxW, _glassPxH;
+    int _glassOffsetX, _glassOffsetY;   // 卡片相对窗口内容根的物理像素偏移
     double _glassCornerPx;
     int _glassWorkerBusy;
     long _glassWorkerStartTick;       // 当前抓帧工作的起始节拍（看门狗用）
@@ -625,7 +647,7 @@ internal sealed class FloatScheduleChildWindow : Window
         }
         _glass.PreventCapture = _snap.PreventCapture;
         _glass.CapturePredictionFrames = _snap.GlassCapturePredictionFrames;
-        if (!_glass.CaptureAndRefract(hwnd, w, h, _glassCornerPx, out bool idle))
+        if (!_glass.CaptureAndRefract(hwnd, w, h, _glassCornerPx, _glassOffsetX, _glassOffsetY, out bool idle))
         {
             // 桌面真的静止（DDA 没有新合成帧）：正常的空闲帧，保持上一帧即可，不算失败、也不重同步参数。
             if (idle) return;
@@ -914,14 +936,21 @@ internal sealed class FloatScheduleChildWindow : Window
                     case FloatScheduleIpcMsgType.Visible:
                     {
                         var v = FloatScheduleIpc.Deserialize<FloatScheduleVisiblePayload>(data);
-                        if (v != null) SetHostVisible(v.Visible, v.DissolveOnHide);
+                        if (v != null) SetHostVisible(v.Visible, v.DissolveOnHide, v.FireworksAllowed);
                         break;
                     }
                     case FloatScheduleIpcMsgType.Shutdown:
                     {
                         bool dissolve = false;
-                        try { dissolve = FloatScheduleIpc.Deserialize<FloatScheduleShutdownPayload>(data)?.Dissolve == true; } catch { }
-                        CloseAndExit(0, dissolve);
+                        bool fireworksAllowed = true;
+                        try
+                        {
+                            var sp = FloatScheduleIpc.Deserialize<FloatScheduleShutdownPayload>(data);
+                            dissolve = sp?.Dissolve == true;
+                            fireworksAllowed = sp?.FireworksAllowed ?? true;
+                        }
+                        catch { }
+                        CloseAndExit(0, playDissolve: dissolve, playFireworks: fireworksAllowed);
                         break;
                     }
                 }
@@ -976,18 +1005,19 @@ internal sealed class FloatScheduleChildWindow : Window
         catch { }
     }
 
-    /// <summary>【进程即将退出】退出消散是否正在进行（宿主看门狗据此避免提前强退）。</summary>
-    public bool IsExitDissolveInProgress => _dissolveForExit || _exitDissolveTcs != null;
+    /// <summary>【进程即将退出】退出效果（消散 / 烟花）是否正在进行（宿主看门狗据此避免提前强退）。</summary>
+    public bool IsExitDissolveInProgress => _exitEffectsTcs != null || _exitWaitingDissolve || _exitWaitingFireworks;
 
-    /// <summary>【进程即将退出】播完粒子消散再退出本进程（UI 线程调用）。</summary>
-    public void PlayExitDissolveAndExit() => CloseAndExit(0, playDissolve: true);
+    /// <summary>【进程即将退出】播完退出效果（粒子消散与/或烟花，二者独立）再退出本进程（UI 线程调用）。</summary>
+    public void PlayExitDissolveAndExit() => CloseAndExit(0, playDissolve: true, playFireworks: _fireworksAllowed);
 
     /// <summary>关闭窗口并退出本进程。
-    /// playDissolve=true（宿主进程退出）时：若悬浮窗可见且满足消散条件，先播完向左上粒子消散（最长约 3s）再退出。</summary>
-    void CloseAndExit(int exitCode = 0, bool playDissolve = false)
+    /// playDissolve=true（宿主进程退出）时：满足消散条件先播完向左上粒子消散；
+    /// playFireworks=true（悬浮窗退出/进程退出）时：独立播放向上 3 发烟花；两者互不依赖、可同时进行，全部结束后退出。</summary>
+    void CloseAndExit(int exitCode = 0, bool playDissolve = false, bool playFireworks = false)
     {
         if (Interlocked.Exchange(ref _exitStarted, 1) != 0) return;
-        if (playDissolve && TryStartExitDissolve(exitCode)) return;
+        if ((playDissolve || playFireworks) && TryStartExitEffects(exitCode, playDissolve, playFireworks)) return;
         ExitProcessNow(exitCode);
     }
 
@@ -1000,49 +1030,90 @@ internal sealed class FloatScheduleChildWindow : Window
         return true;
     }
 
-    /// <summary>【进程即将退出】启动消散并等它播完后退出。返回 true 表示已接管退出（异步）。</summary>
-    bool TryStartExitDissolve(int exitCode)
+    /// <summary>【进程即将退出】启动退出效果（烟花独立启动；消散按条件启动）并等待全部播完后退出。返回 true 表示已接管退出（异步）。</summary>
+    bool TryStartExitEffects(int exitCode, bool playDissolve, bool playFireworks)
     {
         try
         {
-            if (!CanStartExitDissolve()) return false;
-            _dissolveForExit = true;
-            _exitDissolveTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = FinishExitAfterDissolveAsync(exitCode);
-            if (!TryStartDissolveHide())
+            if (!IsVisible) return false;
+            _exitWaitingDissolve = false;
+            _exitWaitingFireworks = false;
+            if (playFireworks && _fireworksAllowed && _fireworksOverlay == null)
             {
-                // 条件不满足（刚检查过，兜底）：直接退出
-                CompleteExitDissolve();
+                var fw = FloatScheduleFireworksOverlay.TryStart(this, _rootPanel, OnFireworksExitFinished);
+                if (fw != null)
+                {
+                    _fireworksOverlay = fw;
+                    _exitWaitingFireworks = true;
+                    SendDissolveLog("退出效果：播放向上 3 发烟花（左/右普通绽放、中间「2027」），与粒子消散相互独立");
+                }
             }
+            else if (_fireworksOverlay != null)
+            {
+                _exitWaitingFireworks = true;
+            }
+            if (playDissolve && CanStartExitDissolve())
+            {
+                _dissolveForExit = true;
+                _exitWaitingDissolve = true;
+                if (!TryStartDissolveHide())
+                {
+                    _dissolveForExit = false;
+                    _exitWaitingDissolve = false;
+                }
+            }
+            if (!_exitWaitingDissolve && !_exitWaitingFireworks) return false;
+            _exitEffectsTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = FinishExitAfterEffectsAsync(exitCode);
             return true;
         }
         catch
         {
             _dissolveForExit = false;
-            CompleteExitDissolve();
+            _exitWaitingDissolve = false;
+            _exitWaitingFireworks = false;
+            if (_fireworksOverlay != null)
+            {
+                try { _fireworksOverlay.Cancel(); } catch { }
+                _fireworksOverlay = null;
+            }
             return false;
         }
     }
 
-    async Task FinishExitAfterDissolveAsync(int exitCode)
+    void OnFireworksExitFinished()
     {
-        var tcs = _exitDissolveTcs;
+        _fireworksOverlay = null;
+        _exitWaitingFireworks = false;
+        CheckExitEffectsDone();
+    }
+
+    async Task FinishExitAfterEffectsAsync(int exitCode)
+    {
+        var tcs = _exitEffectsTcs;
         try
         {
-            if (tcs != null) await Task.WhenAny(tcs.Task, Task.Delay(3600)).ConfigureAwait(false);
+            // 烟花时长已按 250% 放大（含慢放发射约 6.8s），等待上限同步放宽到 9s
+            if (tcs != null) await Task.WhenAny(tcs.Task, Task.Delay(_exitWaitingFireworks ? 9000 : 3800)).ConfigureAwait(false);
         }
         catch { }
         try { await Dispatcher.UIThread.InvokeAsync(() => ExitProcessNow(exitCode)); }
         catch { ExitProcessNow(exitCode); }
     }
 
+    /// <summary>两项退出效果（消散 / 烟花）都结束或超时后放行退出。</summary>
+    void CheckExitEffectsDone()
+    {
+        if (_exitEffectsTcs != null && !_exitWaitingDissolve && !_exitWaitingFireworks)
+            _exitEffectsTcs.TrySetResult(true);
+    }
+
     /// <summary>【进程即将退出】退出消散已播完 / 被跳过 / 被取消。</summary>
     void CompleteExitDissolve()
     {
         _dissolveForExit = false;
-        var t = _exitDissolveTcs;
-        _exitDissolveTcs = null;
-        t?.TrySetResult(true);
+        _exitWaitingDissolve = false;
+        CheckExitEffectsDone();
     }
 
     void ExitProcessNow(int exitCode)
@@ -1050,6 +1121,7 @@ internal sealed class FloatScheduleChildWindow : Window
         try { _antiHideTimer?.Stop(); } catch { }
         _antiHideTimer = null;
         try { CancelDissolve(); } catch { }
+        try { CancelFireworksOverlay(); } catch { }
         // 11.3 合成材质视觉必须在窗口句柄失效前卸载（宿主会按 --corner-radius 重启本进程）
         try { FloatScheduleWinUi11MaterialHost.Detach(); } catch { }
         StopRenderKeepAlive();
@@ -1057,6 +1129,19 @@ internal sealed class FloatScheduleChildWindow : Window
         _allowClose = true;
         try { Close(); } catch { }
         Environment.Exit(exitCode);
+    }
+
+    /// <summary>关闭/取消独立烟花覆盖窗（不影响粒子消散）。</summary>
+    void CancelFireworksOverlay()
+    {
+        var fw = _fireworksOverlay;
+        _fireworksOverlay = null;
+        _exitWaitingFireworks = false;
+        if (fw != null)
+        {
+            try { fw.Cancel(); } catch { }
+        }
+        CheckExitEffectsDone();
     }
 
     /// <summary>用户从托盘图标选择"退出"。
@@ -1081,7 +1166,7 @@ internal sealed class FloatScheduleChildWindow : Window
                 //   宿主收到 ExitRequested 后会等本进程退出再创建进程内悬浮窗，避免两窗重叠。
                 if (CanStartExitDissolve())
                 {
-                    CloseAndExit(0, playDissolve: true);
+                    CloseAndExit(0, playDissolve: true, playFireworks: true);
                     return;
                 }
             }
@@ -1092,21 +1177,21 @@ internal sealed class FloatScheduleChildWindow : Window
                 t.Tick += (_, _) =>
                 {
                     try { t.Stop(); } catch { }
-                    CloseAndExit();
+                    CloseAndExit(0, playDissolve: false, playFireworks: true);
                 };
                 t.Start();
             }
-            catch { CloseAndExit(); }
+            catch { CloseAndExit(0, playDissolve: false, playFireworks: true); }
         });
-        // 硬兜底：即使 UI 线程消息循环卡住 / 定时器未触发，游离悬浮窗也必须在 2 秒内真正退出；
-        //   若正在播退出消散（最长约 3.6s）则等消散结束/超时后再强退，不截断动画。
+        // 兜底：即使 UI 线程消息循环卡住 / 定时器未触发，游离悬浮窗也必须在 2 秒内真正退出；
+        //   若正在播退出消散/退出烟花（烟花约 6.8s）则等效果结束/超时后再强退，不截断动画。
         _ = System.Threading.Tasks.Task.Run(async () =>
         {
             try { await System.Threading.Tasks.Task.Delay(2000).ConfigureAwait(false); } catch { }
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                while (FloatScheduleApp.IsExitDissolveInProgress() && sw.ElapsedMilliseconds < 5000)
+                while (FloatScheduleApp.IsExitDissolveInProgress() && sw.ElapsedMilliseconds < 9000)
                     await System.Threading.Tasks.Task.Delay(100).ConfigureAwait(false);
             }
             catch { }
@@ -1354,8 +1439,14 @@ internal sealed class FloatScheduleChildWindow : Window
         catch { }
     }
 
-    void SetHostVisible(bool visible, bool dissolveOnHide = false)
+    void SetHostVisible(bool visible, bool dissolveOnHide = false, bool fireworksAllowed = true)
     {
+        _fireworksAllowed = fireworksAllowed;
+        if (!fireworksAllowed)
+        {
+            // 进入上课时段：若仍有残留退出烟花覆盖窗，立刻取消；后续退出也不再播放
+            if (_fireworksOverlay != null) CancelFireworksOverlay();
+        }
         if (_hostVisible == visible)
         {
             // 已处于隐藏态：重复的隐藏请求不再播退场动画；若带退出标记则记下（下一次显示时清除）
@@ -1386,6 +1477,7 @@ internal sealed class FloatScheduleChildWindow : Window
             if (EffectiveVisible)
             {
                 bool hadDissolve = CancelDissolve();
+                CancelFireworksOverlay();   // 重新显示：取消可能残留的退出烟花覆盖窗（与消散相互独立）
                 FloatScheduleVideoMaterial.SetPaused(_card, false);   // 视频材质：恢复解码
                 if (hadDissolve && IsVisible)
                 {
@@ -1406,6 +1498,9 @@ internal sealed class FloatScheduleChildWindow : Window
             else
             {
                 FloatScheduleVideoMaterial.SetPaused(_card, true);    // 视频材质：不可见时暂停解码（省 CPU）
+                // 【退出烟花】与光感粒子消散完全独立：仅在「悬浮窗退出」（关闭总开关 / _hostHideAsExit）时播放，
+                // 不管材质和光感是否开启都放；普通隐藏（隐藏规则 / 托盘隐藏）不播。
+                if (_hostHideAsExit) StartFireworksOnWindowExit();
                 // 仅「悬浮窗退出」（宿主关闭总开关：Visible=false 且 DissolveOnHide=true）才播向左上粒子消散；
                 // 普通隐藏（宿主隐藏规则 / 托盘隐藏）仍播内容位移 + 淡化的上滑移出，动画结束后才真正 Hide()
                 if (_hostHideAsExit && TryStartDissolveHide())
@@ -1425,6 +1520,31 @@ internal sealed class FloatScheduleChildWindow : Window
     // ===================== 关闭粒子消散（参考 Alan-CRL/Inkeys 画布清空消散） =====================
     // 仅“液态玻璃 + 光感效果”开启时生效：先采样 CPU/GPU 占用率（后台线程约 100ms），
     // 任一 > 75% 直接隐藏窗口不播任何动画；否则拍下当前卡片快照，在独立覆盖窗里向左上碎裂成粒子飘散。
+    /// <summary>悬浮窗退出（关闭总开关）时播放烟花：独立覆盖窗，不依赖材质/光感，与粒子消散互不影响。</summary>
+    void StartFireworksOnWindowExit()
+    {
+        if (_fireworksOverlay != null) return;
+        if (!_fireworksAllowed)
+        {
+            SendDissolveLog("上课时段：跳过悬浮窗退出烟花");
+            return;
+        }
+        if (!IsVisible) return;
+        try
+        {
+            var fw = FloatScheduleFireworksOverlay.TryStart(this, _rootPanel, () =>
+            {
+                _fireworksOverlay = null;
+                _exitWaitingFireworks = false;
+                CheckExitEffectsDone();
+            });
+            if (fw == null) return;
+            _fireworksOverlay = fw;
+            SendDissolveLog("关闭悬浮窗：播放退出烟花效果（向上 3 发，与粒子消散相互独立）");
+        }
+        catch { }
+    }
+
     bool TryStartDissolveHide()
     {
         if (!IsVisible) return false;
@@ -1487,7 +1607,7 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             var overlay = FloatScheduleDissolveOverlay.TryStart(
                 this,
-                _card,
+                _rootPanel,
                 () =>
                 {
                     // 覆盖窗首帧已显示：此刻隐藏原悬浮窗，用户只看到快照在原地继续碎裂消散
@@ -2769,8 +2889,9 @@ internal sealed class FloatScheduleChildWindow : Window
         w = h = 0;
         try
         {
-            var tl = _card.PointToScreen(new Point(0, 0));
-            var br = _card.PointToScreen(new Point(_card.Bounds.Width, _card.Bounds.Height));
+            // 根容器 = 整个窗口内容（卡片主体上方还挂着「2027」装饰文本），窗口尺寸/贴边/拖动夹取都按根容器算
+            var tl = _rootPanel.PointToScreen(new Point(0, 0));
+            var br = _rootPanel.PointToScreen(new Point(_rootPanel.Bounds.Width, _rootPanel.Bounds.Height));
             w = br.X - tl.X;
             h = br.Y - tl.Y;
             return w > 0 && h > 0;
@@ -3221,9 +3342,9 @@ internal sealed class FloatScheduleChildWindow : Window
         {
             if (!IsVisible) return false;
             if (!FloatScheduleNative.GetCursorPos(out var pt)) return false;
-            if (!_card.IsEffectivelyVisible) return false;
-            var tl = _card.PointToScreen(new Point(0, 0));
-            var br = _card.PointToScreen(new Point(_card.Bounds.Width, _card.Bounds.Height));
+            if (!_rootPanel.IsEffectivelyVisible) return false;
+            var tl = _rootPanel.PointToScreen(new Point(0, 0));
+            var br = _rootPanel.PointToScreen(new Point(_rootPanel.Bounds.Width, _rootPanel.Bounds.Height));
             return tl.X <= pt.X && pt.X < br.X && tl.Y <= pt.Y && pt.Y < br.Y;
         }
         catch { return false; }
