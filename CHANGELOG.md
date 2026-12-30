@@ -24,6 +24,7 @@
 - **优化汉服 Markdown 资源包下载逻辑**：只有 EnableExperimentalFeatures（插件实验性功能） 、 EnableHanfuGuide（启用汉服页面） 、IsDebugOptionsEnabled(宿主的调试选项) 三者同时开启时，才启动汉服 Markdown 热更新
 
 ### 修复
+- **多倒计时 / 周期性倒计时 / 农历多倒计时的进度环与进度条主题色不再固定为蓝色（issue #25）**：此前 `OnInitialized` 漏调 `UpdateProgressColors()`，进度环一直停留在构造时的浅蓝占位色（进度条则用宿主默认强调色），且颜色只在初始化/深浅色切换时静态赋值一次，宿主主题色（如跟随壁纸取色）变化后不会同步。现初始化时即调用 `UpdateProgressColors()`；关闭「自定义进度颜色」时改为通过宿主资源可观察流绑定 `AccentFillColorDefaultBrush`，宿主主题色每次变化都会自动更新进度环与进度条颜色；资源缺失时仍回退浅蓝兜底；切换自定义颜色开关时正确解绑/重绑，控件卸载时释放绑定。
 - **进程退出消散助手在高 DPI 缩放下画面放大到左上角一块**：
   宿主退出时助手进程（`--dissolve-snapshot`）会把快照写进 `WriteableBitmap` 再用 Avalonia `Image` 控件显示，而 `Image` 内部在高 DPI 下走两参数 `DrawImage(image, destRect)`，Skia 把 DIP 尺寸当像素源矩形，只取快照左上角 1/scale 区域拉伸铺满（150% 时只显示左上 2/3 且放大 1.5 倍），随后 `TryStart` 二次截屏又把这个错误画面固化进消散遮罩。现在改为自绘 `SnapshotImageView`（`Render` 中显式传像素源矩形 `new Rect(0,0,PixelSize.Width,PixelSize.Height)` → DIP 目标矩形），助手进程重截与原始导出快照逐区一致。
 - **关闭「防截图」后悬浮窗仍然截不到（看起来像防截图被强制开启）**：材质从液态玻璃切回半透明后，液态玻璃背景采样的 120Hz 节拍器没有任何停止路径，每一拍仍会 `EnsureCaptureExclusion` 把窗口重新设回 `WDA_EXCLUDEFROMCAPTURE`（只有每 5s 全量刷新那一下归还约 60ms），于是用户没开防截图，悬浮窗也几乎无法被截图 / 录屏捕获。现在新增 `StopGlassTimerAv` / `StopGlassTimer`：材质切离液态玻璃、窗口销毁（关闭总开关、切换独立进程、重建窗口）时停止并释放节拍器、归还捕获排除；采样入口增加材质守卫（非液态玻璃直接跳过并归还排除）；`ApplyPreventCapture` 的“让位采样”早退条件限定为材质=液态玻璃；独立进程窗口同步修复（并在收到材质=液态玻璃的设置时补启动节拍器）。

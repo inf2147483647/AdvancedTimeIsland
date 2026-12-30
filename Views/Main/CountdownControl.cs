@@ -36,6 +36,8 @@ public class CountdownControl : ComponentBase<CountdownSettings>
     private Panel circleProgressRoot;
     private Ellipse circleProgressBackground;
     private Avalonia.Controls.Shapes.Path circleProgressPath;
+    private IDisposable? _ringAccentBinding;
+    private IDisposable? _barAccentBinding;
 
     public CountdownControl(TimeBaseService tbs, InSchoolCountdownCalculator inSchoolCalc)
     {
@@ -193,7 +195,13 @@ public class CountdownControl : ComponentBase<CountdownSettings>
     private void UpdateProgressColors()
     {
         circleProgressBackground.Stroke = ThemeHelper.GetProgressRingBackgroundBrush();
-        
+
+        // 先解除上一次的宿主强调色绑定，避免自定义色与宿主主题色互相覆盖
+        _ringAccentBinding?.Dispose();
+        _ringAccentBinding = null;
+        _barAccentBinding?.Dispose();
+        _barAccentBinding = null;
+
         if (Settings.EnableCustomProgressColor)
         {
             circleProgressPath.Stroke = ThemeHelper.GetColorBrush(Settings.ProgressRingColor, true);
@@ -201,10 +209,15 @@ public class CountdownControl : ComponentBase<CountdownSettings>
         }
         else
         {
-            if (Application.Current?.Styles.TryGetResource("AccentFillColorDefaultBrush", Application.Current.ActualThemeVariant, out var accentBrush) == true && accentBrush is IBrush brush)
+            // 绑定宿主强调色资源：主题色（如跟随壁纸取色）变化时自动同步，而非初始化时取一次定值
+            var ringAccent = ThemeHelper.GetAccentBrushObservable();
+            var barAccent = ThemeHelper.GetAccentBrushObservable();
+            if (ringAccent != null && barAccent != null)
             {
-                circleProgressPath.Stroke = brush;
-                progressBar.Foreground = brush;
+                circleProgressPath.ClearValue(Shape.StrokeProperty);
+                progressBar.ClearValue(ProgressBar.ForegroundProperty);
+                _ringAccentBinding = circleProgressPath.Bind(Shape.StrokeProperty, ringAccent);
+                _barAccentBinding = progressBar.Bind(ProgressBar.ForegroundProperty, barAccent);
             }
             else
             {
@@ -239,6 +252,7 @@ public class CountdownControl : ComponentBase<CountdownSettings>
         UpdateTimeStyle(Settings.TimeFontColor, Settings.TimeEnableCustomFontSize ? Settings.TimeFontSize : 0);
         UpdateText4Style(Settings.Text4FontColor, Settings.Text4EnableCustomFontSize ? Settings.Text4FontSize : 0);
         UpdateProgressDisplayMode();
+        UpdateProgressColors();
     }
 
     private void UpdateDisplays()
@@ -394,6 +408,10 @@ public class CountdownControl : ComponentBase<CountdownSettings>
         FontFamilyHelper.BodyFontSizeChanged -= OnBodyFontSizeChanged;
         Settings.PropertyChanged -= OnSettingsChanged;
         vm.PropertyChanged -= OnVmPropertyChanged;
+        _ringAccentBinding?.Dispose();
+        _ringAccentBinding = null;
+        _barAccentBinding?.Dispose();
+        _barAccentBinding = null;
         (vm as IDisposable)?.Dispose();
     }
 

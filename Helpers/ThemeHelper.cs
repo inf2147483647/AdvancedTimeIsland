@@ -1,5 +1,6 @@
 using System;
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Styling;
 
@@ -102,6 +103,21 @@ public static class ThemeHelper
             return brush;
         }
         return IsDarkTheme() ? new SolidColorBrush(Color.Parse("#404040")) : new SolidColorBrush(Color.Parse("#E8E8E8"));
+    }
+
+    /// <summary>
+    /// 宿主强调色（AccentFillColorDefaultBrush）的可观察流：宿主主题色变化（如跟随壁纸取色）时自动推送新刷子，
+    /// 资源缺失时回退浅蓝。手写控件无法使用 {DynamicResource}，用它等价订阅宿主强调色。
+    /// </summary>
+    public static IObservable<object?>? GetAccentBrushObservable()
+    {
+        if (Application.Current is not { } app)
+        {
+            return null;
+        }
+
+        return ((IResourceHost)app).GetResourceObservable("AccentFillColorDefaultBrush",
+            value => value is IBrush brush ? brush : GetLightBlueBrush());
     }
 
     public static string GetProgressRingBackgroundColorHex()
